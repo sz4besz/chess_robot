@@ -38,12 +38,11 @@ public:
     
     std::vector<geometry_msgs::msg::Point> pixelsToTCP(std::string centers);
     void executeMove(Tile fromTile, Tile toTile, MoveType type);
+    std::string take_picture();
 
-    //TODO: REMOVE
-    void normalMove(const geometry_msgs::msg::Point& from, const geometry_msgs::msg::Point& to);
-
-    void movel_normal_script(geometry_msgs::msg::Point from_pt, geometry_msgs::msg::Point to_pt);
     void movel(geometry_msgs::msg::Point pt, float height, std::string orientation);
+    void move_piece(geometry_msgs::msg::Point from_pt, geometry_msgs::msg::Point to_pt);
+    void movel_home_pos();
 
     void movej(geometry_msgs::msg::Point pt, float height, std::string orientation);
     void movej_camera_pos();

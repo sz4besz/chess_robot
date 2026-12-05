@@ -6,6 +6,13 @@ import numpy as np
 from torchvision import transforms, models
 from PIL import Image
 
+ROBOT_MARKER_COORDS = np.float32([
+    [ 0.1299, -0.0928],  # ArUco 0
+    [-0.1741, -0.0979],  # ArUco 1
+    [ 0.1299, -0.3378],  # ArUco 2
+    [-0.1741, -0.3429]   # ArUco 3
+])
+
 class ChessResNet(nn.Module):
     def __init__(self, num_classes=13):
         super(ChessResNet, self).__init__()
@@ -15,33 +22,6 @@ class ChessResNet(nn.Module):
         return self.model(x)
 
 # --- GEOMETRIC HELPERS ---
-def calculate_tile_centers(corners, ids):
-    marker_map = {ids[i][0]: np.mean(corners[i][0], axis=0) for i in range(len(ids))}
-    try:
-        m0, m1, m2, m3 = marker_map[0], marker_map[1], marker_map[2], marker_map[3]
-    except KeyError:
-        return None, 0, 0
-
-    tile_centers = []
-    for r in range(8):
-        r_logical = 7.0 - r
-        for c in range(8):
-            f_logical = float(c)
-            u = (r_logical + 1.0) / 9.0
-            v = f_logical / 7.0
-            
-            a_rail_pt = m1 + u * (m0 - m1)
-            h_rail_pt = m3 + u * (m2 - m3)
-            pixel_pt = a_rail_pt + v * (h_rail_pt - a_rail_pt)
-            
-            tile_centers.append(f"{pixel_pt[0]:.1f},{pixel_pt[1]:.1f}")
-            
-    payload = " ".join(tile_centers)
-    scale_h = np.linalg.norm(m1 - m3)
-    scale_v = np.linalg.norm(m1 - m0)
-    
-    return payload, scale_h, scale_v
-
 def get_board_corners_algebraic(corners, ids):
     marker_map = {ids[i][0]: np.mean(corners[i][0], axis=0) for i in range(len(ids))}
     try:
@@ -81,7 +61,7 @@ def generate_fen(matrix):
 
 # --- THE MAIN CLASS ---
 class imrec:
-    def __init__(self, model_path):
+    def __init__(self, model_path, calib_img_path='/home/mates/onlab/src/chess_robot/scripts/imrec/latest_image/calib_frame.png'):
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         checkpoint = torch.load(model_path, map_location=self.device)
         classes = checkpoint['classes']
@@ -96,6 +76,24 @@ class imrec:
             transforms.ToTensor(),
             transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
         ])
+
+        calib_img = cv.imread(calib_img_path)
+        if calib_img is None:
+            raise FileNotFoundError(f'Missing calibration image at {calib_img_path}')
+
+        aruco_dict = cv.aruco.Dictionary_get(cv.aruco.DICT_4X4_50)
+        aruco_params = cv.aruco.DetectorParameters_create()
+        corners, ids, _ = cv.aruco.detectMarkers(
+            calib_img, aruco_dict, parameters=aruco_params
+        )
+        marker_map = {
+            ids[i][0]: np.mean(corners[i][0], axis=0) for i in range(len(ids))
+        }
+        calib_pixels = np.float32(
+            [marker_map[0], marker_map[1], marker_map[2], marker_map[3]]
+        )
+
+        self.H_matrix, _ = cv.findHomography(calib_pixels, ROBOT_MARKER_COORDS)
 
     def get_board(self, src):
         if src is None: return None
@@ -133,14 +131,45 @@ class imrec:
             board_matrix.append(row_pieces)
 
         return generate_fen(board_matrix)
+    
+    def get_tcp_centers(self, src):
+      if src is None:
+        return None
 
-    def get_centers(self, src):
-        if src is None: return None, 0, 0
-        
-        aruco_dict = cv.aruco.Dictionary_get(cv.aruco.DICT_4X4_50)
-        aruco_params = cv.aruco.DetectorParameters_create()
-        corners, ids, _ = cv.aruco.detectMarkers(src, aruco_dict, parameters=aruco_params)
+      aruco_dict = cv.aruco.Dictionary_get(cv.aruco.DICT_4X4_50)
+      aruco_params = cv.aruco.DetectorParameters_create()
+      corners, ids, _ = cv.aruco.detectMarkers(
+          src, aruco_dict, parameters=aruco_params
+      )
 
-        if ids is None or len(ids) < 4: return None, 0, 0
-        
-        return calculate_tile_centers(corners, ids)
+      if ids is None or len(ids) < 4:
+        return None
+
+      marker_map = {
+          ids[i][0]: np.mean(corners[i][0], axis=0) for i in range(len(ids))
+      }
+      try:
+        m0, m1, m2, m3 = (
+            marker_map[0],
+            marker_map[1],
+            marker_map[2],
+            marker_map[3],
+        )
+      except KeyError:
+        return None
+
+      tile_centers_pixel = []
+      for r in range(8):
+        r_logical = 7.0 - r
+        for c in range(8):
+          u = (r_logical + 1.0) / 9.0
+          v = float(c) / 7.0
+          a_rail_pt = m1 + u * (m0 - m1)
+          h_rail_pt = m3 + u * (m2 - m3)
+          pixel_pt = a_rail_pt + v * (h_rail_pt - a_rail_pt)
+          tile_centers_pixel.append(pixel_pt)
+
+      pts_array = np.array([tile_centers_pixel], dtype="float32")
+      tcp_pts = cv.perspectiveTransform(pts_array, self.H_matrix)[0]
+
+      return " ".join([f"{pt[0]:.5f},{pt[1]:.5f}" for pt in tcp_pts])

@@ -27,4 +27,4 @@ if __name__ == '__main__':
     parser.add_argument('--force', type=int, default=200)
     args = parser.parse_args()
 
-    set_gripper(width=args.width*10, force=args.force*10)
+    set_gripper(width=args.width, force=args.force)

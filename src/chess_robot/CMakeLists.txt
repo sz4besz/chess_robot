@@ -94,6 +94,7 @@ install(
   DIRECTORY scripts/
   DESTINATION lib/${PROJECT_NAME}
   USE_SOURCE_PERMISSIONS
+  PATTERN "imrec/*" EXCLUDE
 )
 
 # Install launch files if any

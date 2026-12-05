@@ -66,4 +66,34 @@ void EngineClient::waitForResponse(string expected){
     while(true) if(readLine().find(expected) != string::npos) break;
 }
 
+bool EngineClient::setElo(int elo) {
+
+    // Standard UCI commands to limit strength and set target Elo
+    std::string elo_config = "setoption name UCI_LimitStrength value true\n"
+                             "setoption name UCI_Elo value " + std::to_string(elo) + "\n";
+
+    sendCommand(elo_config);
+    
+    std::cout << "Successfully set Stockfish Elo to " << elo << std::endl;
+
+    char buffer[1024];
+    std::string response_stream = "";
+    
+    while (true) {
+        ssize_t bytes_received = recv(sock, buffer, sizeof(buffer) - 1, 0);
+        if (bytes_received <= 0) break;
+        
+        buffer[bytes_received] = '\0';
+        response_stream += buffer;
+        
+        if (response_stream.find("readyok") != std::string::npos) {
+            std::cout << "Stockfish successfully applied Elo " << elo << " and is ready." << std::endl;
+            return true;
+        }
+    }
+    
+    std::cerr << "Timeout or failure waiting for Stockfish readyok confirmation." << std::endl;
+    return false;
+}
+
 

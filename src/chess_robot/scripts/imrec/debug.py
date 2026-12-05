@@ -11,10 +11,10 @@ from PIL import Image
 # --- CONFIGURATION ---
 BASE_PATH = "/home/mates/onlab/src/chess_robot/scripts/imrec"
 IMAGE_DIR = os.path.join(BASE_PATH, "testImages")
-RESULTS_DIR = os.path.join(BASE_PATH, "results")
+TESTS_DIR = os.path.join(BASE_PATH, "results")
 MODEL_PATH = os.path.join(BASE_PATH, "chess_brain.pth")
 
-TEST_IMAGES = ["test1.png", "test2.png", "test3.png"]
+TEST_IMAGES = ["latest_frame.png"]
 
 EXPECTED_FENS = {
     "test1.png": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR",        
@@ -26,6 +26,13 @@ EXPECTED_FENS = {
     "test7.png": "4k3/rnbq1bnr/p3p3/1ppp1ppP/1PPPPPPp/P2K4/RNB2BNR/4Q3" 
 }
 
+ROBOT_MARKER_COORDS = np.float32([
+    [ 0.1299, -0.0928],  # ArUco 0
+    [-0.1741, -0.0979],  # ArUco 1
+    [ 0.1299, -0.3378],  # ArUco 2
+    [-0.1741, -0.3429]   # ArUco 3
+])
+
 class ChessResNet(nn.Module):
     def __init__(self, num_classes=13):
         super(ChessResNet, self).__init__()
@@ -34,41 +41,42 @@ class ChessResNet(nn.Module):
     def forward(self, x):
         return self.model(x)
 
-# --- THE GEOMETRIC DEFINITIONS (CLEANED UP) ---
+# --- THE GEOMETRIC DEFINITIONS (MATCHING IMREC) ---
 
-def calculate_tile_centers(corners, ids):
+def calculate_tcp_centers(corners, ids):
     """
-    Computes all 64 tile centers sequentially (A8 down to H1) and scales using rail algebra.
-    Returns: (payload_string, scale_h, scale_v) or (None, 0, 0) if verification fails.
+    Computes all 64 tile centers using homography from physical robot coordinates,
+    exactly matching the logic in imrec.py's get_tcp_centers.
+    Returns: (payload_string, pixel_centers) or (None, None) if verification fails.
     """
     marker_map = {ids[i][0]: np.mean(corners[i][0], axis=0) for i in range(len(ids))}
     try:
-        # Markers: 0=A_top, 1=A_bot, 2=H_top, 3=H_bot
         m0, m1, m2, m3 = marker_map[0], marker_map[1], marker_map[2], marker_map[3]
     except KeyError:
-        return None, 0, 0
+        return None, None
 
-    tile_centers = []
-    for r in range(8):          # r=0 is Rank 8, r=7 is Rank 1
-        r_logical = 7.0 - r     # Maps loop index to logical rank coordinates (7 down to 0)
-        for c in range(8):      # c=0 is File a, c=7 is File h
+    pixel_markers = np.float32([m0, m1, m2, m3])
+    H_matrix, _ = cv.findHomography(pixel_markers, ROBOT_MARKER_COORDS)
+
+    tile_centers_pixel = []
+    for r in range(8):
+        r_logical = 7.0 - r
+        for c in range(8):
             f_logical = float(c)
             
-            # Rail & Bridge vector tracking percentages
             u = (r_logical + 1.0) / 9.0
             v = f_logical / 7.0
             
             a_rail_pt = m1 + u * (m0 - m1)
             h_rail_pt = m3 + u * (m2 - m3)
             pixel_pt = a_rail_pt + v * (h_rail_pt - a_rail_pt)
+            tile_centers_pixel.append(pixel_pt)
             
-            tile_centers.append(f"{pixel_pt[0]:.1f},{pixel_pt[1]:.1f}")
-            
-    payload = " ".join(tile_centers)
-    scale_horizontal = np.linalg.norm(m1 - m3)  # Distance from a1-bot to h1-bot (across 7 files)
-    scale_vertical = np.linalg.norm(m1 - m0)    # Distance from a1-bot to a8-top (across 9 ranks)
+    pts_array = np.array([tile_centers_pixel], dtype="float32")
+    tcp_pts = cv.perspectiveTransform(pts_array, H_matrix)[0]
     
-    return payload, scale_horizontal, scale_vertical
+    payload = " ".join([f"{pt[0]:.5f},{pt[1]:.5f}" for pt in tcp_pts])
+    return payload, tile_centers_pixel
 
 def get_board_corners_algebraic(corners, ids):
     """Uses the Rail & Bridge method to find the 8x8 board corners"""
@@ -84,12 +92,11 @@ def get_board_corners_algebraic(corners, ids):
         h_rail_pt = m3 + u * (m2 - m3)
         return a_rail_pt + v * (h_rail_pt - a_rail_pt)
 
-    # Re-ordered to put Rank 8 at the TOP of the warped image output
     return np.float32([
-        get_pt(7.5, -0.5),   # a8 corner -> maps to (0,0) Top-Left
-        get_pt(7.5, 7.5),    # h8 corner -> maps to (900,0) Top-Right
-        get_pt(-0.5, 7.5),   # h1 corner -> maps to (900,900) Bottom-Right
-        get_pt(-0.5, -0.5)   # a1 corner -> maps to (0,900) Bottom-Left
+        get_pt(7.5, -0.5),
+        get_pt(7.5, 7.5),
+        get_pt(-0.5, 7.5),
+        get_pt(-0.5, -0.5)
     ])
 
 # --- UTILITIES ---
@@ -123,53 +130,90 @@ def fen_to_matrix(fen_string):
 # --- PROCESSING ENGINE ---
 def process_batch_image(img_name, model, classes, device, transform):
     img_id = os.path.splitext(img_name)[0]
-    out_path = os.path.join(RESULTS_DIR, img_id)
+    out_path = os.path.join(TESTS_DIR, img_id)
     os.makedirs(out_path, exist_ok=True)
     
-    src = cv.imread(os.path.join(IMAGE_DIR, img_name))
-    if src is None: return
+    image_path = os.path.join(IMAGE_DIR, img_name)
+    print(f"\n[{img_name}] Starting processing")
+    print(f"[{img_name}] Image path: {image_path}")
+    src = cv.imread(image_path)
+    if src is None:
+        print(f"[{img_name}] ERROR: OpenCV could not read image")
+        return
+    print(f"[{img_name}] Image loaded: {src.shape[1]}x{src.shape[0]}")
 
-    # 1. ARUCO DETECTION (Legacy API)
-    aruco_dict = cv.aruco.Dictionary_get(cv.aruco.DICT_4X4_50)
-    aruco_params = cv.aruco.DetectorParameters_create()
+    # 1. ARUCO DETECTION
+    try:
+        aruco_dict = cv.aruco.Dictionary_get(cv.aruco.DICT_4X4_50)
+        aruco_params = cv.aruco.DetectorParameters_create()
+    except AttributeError as exc:
+        print(f"[{img_name}] ERROR: OpenCV ArUco API is unavailable: {exc}")
+        return
     corners, ids, _ = cv.aruco.detectMarkers(src, aruco_dict, parameters=aruco_params)
 
     if ids is None or len(ids) < 4:
-        print(f"[{img_name}]: FAILED - Missing Markers")
+        detected_ids = [] if ids is None else ids.flatten().tolist()
+        print(
+            f"[{img_name}] ERROR: Missing markers; "
+            f"detected IDs: {detected_ids}, expected at least 4"
+        )
         return
+    print(f"[{img_name}] ArUco markers detected: {ids.flatten().tolist()}")
 
-    # 2. RUN GEOMETRIC UTILITY DEF
-    payload, scale_h, scale_v = calculate_tile_centers(corners, ids)
+    aruco_debug = cv.aruco.drawDetectedMarkers(src.copy(), corners, ids)
+    aruco_path = os.path.join(out_path, "debug_01_aruco.png")
+    if not cv.imwrite(aruco_path, aruco_debug):
+        print(f"[{img_name}] ERROR: Could not write {aruco_path}")
+
+    # 2. RUN GEOMETRIC UTILITY DEF (TCP Centers)
+    payload, pixel_centers = calculate_tcp_centers(corners, ids)
     if payload is None:
-        print(f"[{img_name}]: FAILED - Required marker IDs missing")
+        print(
+            f"[{img_name}] ERROR: Required marker IDs 0, 1, 2, and 3 "
+            "were not all detected"
+        )
         return
+    print(f"[{img_name}] TCP centers calculated")
+
+    centers_debug = src.copy()
+    for pt in pixel_centers:
+        cv.circle(centers_debug, (int(pt[0]), int(pt[1])), 4, (0, 0, 255), -1)
+    centers_path = os.path.join(out_path, "debug_02_centers.png")
+    if not cv.imwrite(centers_path, centers_debug):
+        print(f"[{img_name}] ERROR: Could not write {centers_path}")
 
     # 3. ALGEBRAIC WARP
     rect = get_board_corners_algebraic(corners, ids)
+    if rect is None:
+        print(f"[{img_name}] ERROR: Could not calculate board corners")
+        return
     M = cv.getPerspectiveTransform(rect, np.float32([[0,0], [900,0], [900,900], [0,900]]))
     warped = cv.warpPerspective(src, M, (900, 900))
 
-    # 4. DEBUG PICTURES
+    warped_path = os.path.join(out_path, "debug_03_warped.png")
+    if not cv.imwrite(warped_path, warped):
+        print(f"[{img_name}] ERROR: Could not write {warped_path}")
+
+    # 4. GRID OVERLAY
     grid_pts = np.linspace(0, 900, 9).astype(int)
     grid_viz = warped.copy()
     for pt in grid_pts:
         cv.line(grid_viz, (pt, 0), (pt, 900), (255, 0, 0), 2)
         cv.line(grid_viz, (0, pt), (900, pt), (255, 0, 0), 2)
-    cv.imwrite(os.path.join(out_path, "debug_algebra_grid.png"), grid_viz)
+    grid_path = os.path.join(out_path, "debug_04_grid.png")
+    if not cv.imwrite(grid_path, grid_viz):
+        print(f"[{img_name}] ERROR: Could not write {grid_path}")
 
     # 5. CNN INFERENCE LOOP 
     board_matrix = []
-    diag_data = []
     expected_matrix = fen_to_matrix(EXPECTED_FENS[img_name]) if img_name in EXPECTED_FENS else None
 
     for r in range(8):
         row_pieces = []
         for c in range(8):
-            sq = f"{chr(ord('a')+c)}{8-r}"
             y1, y2 = grid_pts[r], grid_pts[r+1]
             x1, x2 = grid_pts[c], grid_pts[c+1]
             
-            # Pre-process the tile for the CNN 
             tile = cv.bilateralFilter(warped[y1:y2, x1:x2], d=9, sigmaColor=75, sigmaSpace=75)
             pil_img = Image.fromarray(cv.cvtColor(tile, cv.COLOR_BGR2RGB))
             input_tensor = transform(pil_img).unsqueeze(0).to(device)
@@ -177,15 +221,54 @@ def process_batch_image(img_name, model, classes, device, transform):
             with torch.no_grad():
                 logits = model(input_tensor)
                 probs = torch.softmax(logits, dim=1)[0]
-                confs, idxs = torch.topk(probs, 2)
+                _, idxs = torch.topk(probs, 1)
                 final_label = classes[idxs[0].item()]
-                runner_up = classes[idxs[1].item()]
-                
                 row_pieces.append(final_label)
-                exp = expected_matrix[r][c] if expected_matrix else "N/A"
-                diag_data.append((sq, final_label, confs[0].item(), runner_up, confs[1].item(), exp))
 
         board_matrix.append(row_pieces)
+    print(f"[{img_name}] CNN inference completed")
+
+    # 6. DETECTED PIECES OVERLAY
+    pieces_debug = warped.copy()
+    for r, row_pieces in enumerate(board_matrix):
+        for c, piece in enumerate(row_pieces):
+            if piece == "empty":
+                continue
+
+            x1, x2 = grid_pts[c], grid_pts[c + 1]
+            y1, y2 = grid_pts[r], grid_pts[r + 1]
+            cv.rectangle(pieces_debug, (x1, y1), (x2, y2), (0, 255, 0), 3)
+
+            text = str(piece)
+            text_size, _ = cv.getTextSize(
+                text, cv.FONT_HERSHEY_SIMPLEX, 2.0, 4
+            )
+            text_x = x1 + (x2 - x1 - text_size[0]) // 2
+            text_y = y1 + (y2 - y1 + text_size[1]) // 2
+            cv.putText(
+                pieces_debug,
+                text,
+                (text_x, text_y),
+                cv.FONT_HERSHEY_SIMPLEX,
+                2.0,
+                (0, 0, 0),
+                8,
+                cv.LINE_AA,
+            )
+            cv.putText(
+                pieces_debug,
+                text,
+                (text_x, text_y),
+                cv.FONT_HERSHEY_SIMPLEX,
+                2.0,
+                (0, 255, 255),
+                4,
+                cv.LINE_AA,
+            )
+
+    pieces_path = os.path.join(out_path, "debug_05_piece_detection.png")
+    if not cv.imwrite(pieces_path, pieces_debug):
+        print(f"[{img_name}] ERROR: Could not write {pieces_path}")
 
     # --- LOGGING ---
     final_fen = generate_fen(board_matrix)
@@ -194,20 +277,22 @@ def process_batch_image(img_name, model, classes, device, transform):
     if not is_correct:
         print(f"   Detected: {final_fen}")
         
-    # Print clean calibration measurements to terminal
     print("\n--- GEOMETRIC SYSTEM CALIBRATION DATA ---")
-    print(f"Tile Centers Payload (A8 -> H1):\n{payload[:120]}... [TRUNCATED]")
-    print(f"Adjacent Marker Horizontal Scale (m1 <-> m3): {scale_h:.2f} pixels")
-    print(f"Adjacent Marker Vertical Scale   (m1 <-> m0): {scale_v:.2f} pixels")
+    print(f"TCP Centers Payload (A8 -> H1):\n{payload[:120]}... [TRUNCATED]")
     print("-----------------------------------------\n")
 
 if __name__ == "__main__":
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Using device: {device}")
+    print(f"Loading model: {MODEL_PATH}")
     checkpoint = torch.load(MODEL_PATH, map_location=device)
+    print("Model checkpoint loaded")
     classes = checkpoint['classes']
+    print(f"Loaded classes: {classes}")
     model = ChessResNet(num_classes=len(classes)).to(device)
     model.load_state_dict(checkpoint['model_state'])
     model.eval()
+    print("Model weights loaded and evaluation mode enabled")
     
     tf = transforms.Compose([
         transforms.Resize((64, 64)),
@@ -215,5 +300,6 @@ if __name__ == "__main__":
         transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
     ])
     
+    print(f"Processing {len(TEST_IMAGES)} configured images")
     for img in TEST_IMAGES:
         process_batch_image(img, model, classes, device, tf)

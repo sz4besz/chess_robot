@@ -37,8 +37,10 @@ enum MoveType{
     NORMAL,
     CAPTURE,
     EN_PASSANT_CAPTURE,
-    CASTLE,
-    PROMOTION
+    QCASTLE,
+    KCASTLE,
+    PROMOTION,
+    PROMOTION_CAPTURE
 };
 
 struct Piece {

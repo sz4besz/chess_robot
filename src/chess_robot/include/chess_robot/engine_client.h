@@ -26,6 +26,9 @@ public:
     // Helper for init
     void waitForResponse(std::string expected);
 
+    // Set ELO before game
+    bool setElo(int elo);
+
     bool isConnected() const { return sock != -1; }
 };
 

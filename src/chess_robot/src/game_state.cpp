@@ -5,14 +5,10 @@
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
-#include <iterator>
-#include <unordered_map>
-#include <utility>
 #include <string>
 #include <iostream>
-#include <sstream>
 
-#include "chess_robot/engine_client.h"
+
 
 using std::string;
 
@@ -198,7 +194,7 @@ void GameState::move(Tile fromTile, Tile toTile, char promotion){
         if(idx <= 7 || idx >=56){
             Color c = pawn.color;
             if(promotion == ' ') promotion = 'q';
-            promotion = c == WHITE ? std::toupper(promotion): promotion;
+            promotion = c == WHITE ? std::toupper(promotion) : std::tolower(promotion);
             Piece promoted(promotion);
             promoted.moved =true;
             setPiece(toTile, promoted);
@@ -217,14 +213,16 @@ MoveType GameState::getMoveType(Tile fromTile, Tile toTile){
     Piece fromPiece = getPieceAtTile(fromTile);
     Piece toPiece = getPieceAtTile(toTile);
     int diff = static_cast<int>(fromTile) - static_cast<int>(toTile);
-    Piece pawn = getPieceAtTile(toTile);
     
     // If move was a castle: the king has moved 2 tiles
+    
     // Queen side castle: diff is 2
+    if(fromPiece.type == KING && diff == 2){
+        return QCASTLE;
+    }
 
-    if(fromPiece.type == KING && abs(diff) == 2){
-        return CASTLE;
-        
+    if(fromPiece.type == KING && diff == -2){
+        return KCASTLE;
     }
 
     // If pawn captures with en passsant, the other pawn isnt removed aautomatically 
@@ -233,18 +231,22 @@ MoveType GameState::getMoveType(Tile fromTile, Tile toTile){
         return EN_PASSANT_CAPTURE;
     }
 
+    // Capture is when a piece is moved on top of another
+    else if (toPiece.type != NONE) return CAPTURE;
+
     // Promotion is when a pawn stands on the first or last rank
-    else if(pawn.type == PAWN){
+    else if(fromPiece.type == PAWN){
         int idx = static_cast<int>(toTile);
         if(idx <= 7 || idx >=56){
+            // Check if piece removal is needed
+            if (toPiece.type != NONE) return PROMOTION_CAPTURE;
             return PROMOTION;
         }
     }
 
     // Normal move is when a piece moves to an empty tile
-    else{
-        return NORMAL;
-    }
+    return NORMAL;
+    
     
 }
 
