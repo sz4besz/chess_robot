@@ -6,7 +6,11 @@ import os
 import cv2 as cv
 import numpy as np
 
-from imrec import BOARD_SIZE, get_board_corners_algebraic, imrec
+from imrec import (
+    BOARD_SIZE,
+    ROBOT_MARKER_COORDS,
+    imrec,
+)
 
 
 BASE_PATH = "/home/mates/onlab/src/chess_robot/scripts/imrec"
@@ -14,17 +18,16 @@ IMAGE_DIR = os.path.join(BASE_PATH, "testImages")
 TESTS_DIR = os.path.join(BASE_PATH, "results")
 MODEL_PATH = os.path.join(BASE_PATH, "chess_brain.pth")
 CALIB_IMAGE = os.path.join(BASE_PATH, "latest_image", "calib_frame.png")
-TEST_IMAGES = ["latest_frame.png"]
+LATEST_IMAGE = os.path.join(BASE_PATH, "latest_image", "latest_frame.png")
 
 EXPECTED_FENS = {
-    "test1.png": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR",
-    "test2.png": "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR",
-    "test3.png": "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR",
-    "test4.png": "rnbqkbnr/pppp1ppp/8/4p3/3PP3/8/PPP2PPP/RNBQKBNR",
-    "test5.png": "8/8/rnbqkbnr/pppppppp/PPPPPPPP/RNBQKBNR/8/8",
-    "test6.png": "2b1k1n1/rn1q1b1r/p1p1p2P/1pp2pp1/1PPPP1Pp/P2K1P2/R1B2B1R/1N2Q1N1",
-    "test7.png": "4k3/rnbq1bnr/p3p3/1ppp1ppP/1PPPPPPp/P2K4/RNB2BNR/4Q3",
+    "calib_frame_backup.png": "8/8/8/8/8/8/8/8",
+    "calib_frame.png": "8/8/8/8/8/8/8/8",
 }
+MARKER_IDS = (0, 1, 2, 3)
+BOARD_CORNER_MARKER_IDS = (0, 2, 3, 1)
+FILES = ["a", "b", "c", "d", "e", "f", "g", "h"]
+RANKS = ["8", "7", "6", "5", "4", "3", "2", "1"]
 
 
 def detect_markers(image, vision):
@@ -35,7 +38,7 @@ def detect_markers(image, vision):
             f"Expected four ArUco markers, detected {detected_ids}"
         )
 
-    missing_ids = set(range(4)) - marker_map.keys()
+    missing_ids = set(MARKER_IDS) - marker_map.keys()
     if missing_ids:
         raise RuntimeError(
             f"Missing marker IDs {sorted(missing_ids)}; "
@@ -45,22 +48,93 @@ def detect_markers(image, vision):
     return corners, ids, marker_map
 
 
-def get_tile_centers(marker_map):
-    tile_centers = []
-    for row in range(8):
-        logical_row = 7.0 - row
-        u = (logical_row + 1.0) / 9.0
-        for column in range(8):
-            v = float(column) / 7.0
-            a_rail = marker_map[1] + u * (
-                marker_map[0] - marker_map[1]
-            )
-            h_rail = marker_map[3] + u * (
-                marker_map[2] - marker_map[3]
-            )
-            tile_centers.append(a_rail + v * (h_rail - a_rail))
+def get_marker_plane_transform(marker_map):
+    try:
+        marker_centers = np.float32(
+            [marker_map[marker_id] for marker_id in BOARD_CORNER_MARKER_IDS]
+        )
+    except KeyError:
+        return None
 
-    return np.asarray(tile_centers, dtype=np.float32)
+    # Normalized marker quad in A8, H8, H1, A1 order.
+    normalized_corners = np.float32([[0, 0], [1, 0], [1, 1], [0, 1]])
+    return cv.getPerspectiveTransform(normalized_corners, marker_centers)
+
+
+def map_board_positions(marker_map, positions):
+    transform = get_marker_plane_transform(marker_map)
+    if transform is None:
+        return None
+
+    positions = np.asarray([positions], dtype=np.float32)
+    return cv.perspectiveTransform(positions, transform)[0]
+
+
+def get_tile_centers(marker_map):
+    # File markers align with a/h centers; rank markers sit one square beyond
+    # the outer ranks (10x8 virtual grid).
+    tile_positions = [
+        [column / 7.0, (row + 1.0) / 9.0]
+        for row in range(8)
+        for column in range(8)
+    ]
+    return map_board_positions(marker_map, tile_positions)
+
+
+def get_board_corners(marker_map):
+    left_edge = -0.5 / 7.0
+    right_edge = 1.0 + 0.5 / 7.0
+    top_edge = 0.5 / 9.0
+    bottom_edge = 1.0 - 0.5 / 9.0
+
+    board_corners = [
+        [left_edge, top_edge],
+        [right_edge, top_edge],
+        [right_edge, bottom_edge],
+        [left_edge, bottom_edge],
+    ]
+    return map_board_positions(marker_map, board_corners)
+
+
+def get_tcp_points(marker_map, vision):
+    """Project current tile centers directly into robot base coordinates.
+
+    Because the camera is fixed above the table plane, H_calib already maps
+    any pixel on the table plane directly to robot (X, Y) coordinates—even
+    when the board is slid or rotated.
+    """
+    pixel_centers = get_tile_centers(marker_map)
+    if pixel_centers is None:
+        return None
+
+    return cv.perspectiveTransform(
+        pixel_centers[None],
+        vision.H_calib,
+    )[0]
+
+
+def get_marker_tcp_points(marker_map, vision):
+    marker_pixels = np.float32(
+        [marker_map[marker_id] for marker_id in MARKER_IDS]
+    )
+    projected = cv.perspectiveTransform(
+        marker_pixels[None],
+        vision.H_calib,
+    )[0]
+    return {
+        marker_id: projected[index]
+        for index, marker_id in enumerate(MARKER_IDS)
+    }
+
+
+def parse_tcp_payload(payload):
+    if not payload:
+        return None
+    points = []
+    for token in payload.strip().split():
+        x_str, y_str = token.split(",")
+        points.append([float(x_str), float(y_str)])
+    return np.asarray(points, dtype=np.float32)
 
 
 def fen_to_matrix(fen):
@@ -81,11 +155,65 @@ def save_image(path, image):
         raise RuntimeError(f"Could not write debug image: {path}")
 
 
-def process_batch_image(image_name, vision, image_dir, output_dir):
-    output_path = os.path.join(output_dir, os.path.splitext(image_name)[0])
+def render_tcp_overlay(
+    source,
+    corners,
+    ids,
+    marker_map,
+    marker_tcp_map,
+    pixel_centers,
+    tcp_points,
+):
+    canvas = cv.aruco.drawDetectedMarkers(source.copy(), corners, ids)
+
+    for marker_id in MARKER_IDS:
+        center = marker_map[marker_id]
+        x, y = int(round(center[0])), int(round(center[1]))
+        robot_x, robot_y = marker_tcp_map[marker_id]
+        calib_x, calib_y = ROBOT_MARKER_COORDS[marker_id]
+        shift_mm = np.linalg.norm([robot_x - calib_x, robot_y - calib_y]) * 1000.0
+        cv.circle(canvas, (x, y), 6, (255, 0, 255), -1)
+        cv.putText(
+            canvas,
+            f"ID{marker_id} ({robot_x:.3f}, {robot_y:.3f}) d={shift_mm:.1f}mm",
+            (x + 8, y - 8),
+            cv.FONT_HERSHEY_SIMPLEX,
+            0.40,
+            (255, 255, 0),
+            1,
+            cv.LINE_AA,
+        )
+
+    shown_squares = {"a8", "h8", "a1", "h1", "e4", "d5"}
+    for index, (pixel, tcp) in enumerate(zip(pixel_centers, tcp_points)):
+        row, column = divmod(index, 8)
+        square = f"{FILES[column]}{RANKS[row]}"
+        x, y = int(round(pixel[0])), int(round(pixel[1]))
+        cv.circle(canvas, (x, y), 4, (0, 0, 255), -1)
+        if square not in shown_squares:
+            continue
+
+        cv.putText(
+            canvas,
+            f"{square}: {tcp[0]:.3f},{tcp[1]:.3f}",
+            (x + 5, y - 5),
+            cv.FONT_HERSHEY_SIMPLEX,
+            0.38,
+            (0, 255, 0),
+            1,
+            cv.LINE_AA,
+        )
+
+    return canvas
+
+
+def process_batch_image(image_path, vision, output_dir, output_name=None):
+    image_name = os.path.basename(image_path)
+    if output_name is None:
+        output_name = os.path.splitext(image_name)[0]
+    output_path = os.path.join(output_dir, output_name)
     os.makedirs(output_path, exist_ok=True)
 
-    image_path = os.path.join(image_dir, image_name)
     source = cv.imread(image_path)
     if source is None:
         raise FileNotFoundError(f"Could not read image: {image_path}")
@@ -99,22 +227,48 @@ def process_batch_image(image_name, vision, image_dir, output_dir):
     )
 
     pixel_centers = get_tile_centers(marker_map)
-    tcp_payload = vision.get_tcp_centers(source, marker_map)
-    if tcp_payload is None:
-        raise RuntimeError(
-            f"[{image_name}] Could not calculate TCP centers"
-        )
-    tcp_points = np.asarray(
-        [
-            [float(value) for value in point.split(",")]
-            for point in tcp_payload.split()
-        ],
-        dtype=np.float32,
-    )
+    if pixel_centers is None:
+        raise RuntimeError(f"[{image_name}] Could not calculate tile centers")
+
+    tcp_points = get_tcp_points(marker_map, vision)
+    if tcp_points is None:
+        raise RuntimeError(f"[{image_name}] Could not calculate TCP centers")
     if len(tcp_points) != 64:
         raise RuntimeError(
             f"[{image_name}] Expected 64 TCP centers, got {len(tcp_points)}"
         )
+
+    marker_tcp_map = get_marker_tcp_points(marker_map, vision)
+    max_shift_mm = max(
+        np.linalg.norm(marker_tcp_map[m_id] - ROBOT_MARKER_COORDS[m_id]) * 1000.0
+        for m_id in MARKER_IDS
+    )
+    print(
+        f"[{image_name}] Max marker shift from calibration: {max_shift_mm:.1f} mm"
+    )
+
+    # Cross-check against production vision.get_tcp_centers()
+    prod_payload = vision.get_tcp_centers(source, marker_map)
+    prod_points = parse_tcp_payload(prod_payload)
+    if prod_points is not None and len(prod_points) == 64:
+        max_diff_mm = (
+            np.max(np.linalg.norm(prod_points - tcp_points, axis=1)) * 1000.0
+        )
+        if max_diff_mm > 0.5:
+            print(
+                f"[{image_name}] WARNING: imrec.get_tcp_centers() differs from "
+                f"direct H_calib by {max_diff_mm:.1f} mm "
+                f"(check if H_board_shift is still in imrec.py!)"
+            )
+        else:
+            print(
+                f"[{image_name}] Production get_tcp_centers() matches "
+                f"direct H_calib (max diff: {max_diff_mm:.2f} mm)"
+            )
+
+    tcp_payload = " ".join(
+        f"{point[0]:.5f},{point[1]:.5f}" for point in tcp_points
+    )
 
     centers_image = source.copy()
     for point in pixel_centers:
@@ -126,8 +280,20 @@ def process_batch_image(image_name, vision, image_dir, output_dir):
             -1,
         )
     save_image(os.path.join(output_path, "debug_02_centers.png"), centers_image)
+    save_image(
+        os.path.join(output_path, "debug_06_tcp_centers.png"),
+        render_tcp_overlay(
+            source,
+            corners,
+            ids,
+            marker_map,
+            marker_tcp_map,
+            pixel_centers,
+            tcp_points,
+        ),
+    )
 
-    board_corners = get_board_corners_algebraic(corners, ids)
+    board_corners = get_board_corners(marker_map)
     if board_corners is None:
         raise RuntimeError(f"[{image_name}] Could not calculate board corners")
     destination = np.float32(
@@ -207,11 +373,12 @@ def process_batch_image(image_name, vision, image_dir, output_dir):
 
     expected_fen = EXPECTED_FENS.get(image_name)
     if expected_fen is None:
-        print(f"[{image_name}] Detected FEN: {fen} (no expected FEN configured)")
+        print(f"[{image_name}] Detected FEN: {fen}")
     else:
         result = "CORRECT" if fen == expected_fen else "FAILED"
         print(f"[{image_name}] {result}")
         if result == "FAILED":
+            print(f"Expected: {expected_fen}")
             print(f"Detected: {fen}")
 
     print(f"[{image_name}] TCP centers (a8 to h1):\n{tcp_payload}")
@@ -221,27 +388,45 @@ def process_batch_image(image_name, vision, image_dir, output_dir):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Run board and TCP debug overlays using the production vision code."
+        description=(
+            "Run calibration, latest-frame, and optional batch-image "
+            "diagnostics using the production vision code."
+        )
     )
     parser.add_argument("--model", default=MODEL_PATH)
     parser.add_argument("--calib", default=CALIB_IMAGE)
+    parser.add_argument("--latest", default=LATEST_IMAGE)
     parser.add_argument("--image-dir", default=IMAGE_DIR)
     parser.add_argument("--output-dir", default=TESTS_DIR)
     parser.add_argument(
         "--image",
         action="append",
         dest="images",
-        help="Image filename to process; may be supplied more than once.",
+        help=(
+            "Additional image filename from --image-dir; may be supplied "
+            "more than once."
+        ),
     )
     args = parser.parse_args()
 
     vision = imrec(args.model, calib_img_path=args.calib)
-    for image_name in args.images or TEST_IMAGES:
+    process_batch_image(args.calib, vision, args.output_dir)
+
+    if os.path.exists(args.latest):
+        process_batch_image(args.latest, vision, args.output_dir)
+    else:
+        print(f"[INFO] Skipping missing latest frame: {args.latest}")
+
+    for image_name in args.images or []:
+        image_path = os.path.join(args.image_dir, image_name)
         process_batch_image(
-            image_name,
+            image_path,
             vision,
-            args.image_dir,
             args.output_dir,
+            output_name=os.path.join(
+                "tests",
+                os.path.splitext(image_name)[0],
+            ),
         )
 
 

@@ -5,23 +5,21 @@ import torch.nn as nn
 from PIL import Image
 from torchvision import models, transforms
 
-
-# Marker positions in robot coordinates, ordered by ArUco ID.
-ROBOT_MARKER_COORDS = np.float32(
-    [
-        [0.1299, -0.0928],
-        [-0.1741, -0.0979],
-        [0.1299, -0.3378],
-        [-0.1741, -0.3429],
-    ]
-)
+# ArUco marker positions in robot base coords (IDs 0, 1, 2, 3)
+ROBOT_MARKER_COORDS = np.float32([
+    [0.1299, -0.0928],
+    [-0.1741, -0.0979],
+    [0.1299, -0.3378],
+    [-0.1741, -0.3429],
+])
 TILE_SIZE = 64
 BOARD_SIZE = TILE_SIZE * 8
+CORNER_IDS = (0, 2, 3, 1)  # A8, H8, H1, A1 order
 
 
 class ChessResNet(nn.Module):
     def __init__(self, num_classes=13):
-        super(ChessResNet, self).__init__()
+        super().__init__()
         self.model = models.resnet18()
         self.model.fc = nn.Linear(self.model.fc.in_features, num_classes)
 
@@ -29,158 +27,92 @@ class ChessResNet(nn.Module):
         return self.model(x)
 
 
-def get_board_corners_algebraic(corners, ids):
-    return get_board_corners_from_map(get_marker_map(corners, ids))
-
-
 def get_marker_map(corners, ids):
     if ids is None:
         return {}
-    return {
-        int(ids[index][0]): np.mean(corners[index][0], axis=0)
-        for index in range(len(ids))
-    }
+    return {int(ids[i][0]): np.mean(corners[i][0], axis=0) for i in range(len(ids))}
 
 
-def get_board_corners_from_map(marker_map):
+def map_board_positions(marker_map, positions):
     try:
-        m0, m1, m2, m3 = (
-            marker_map[0],
-            marker_map[1],
-            marker_map[2],
-            marker_map[3],
-        )
+        marker_pts = np.float32([marker_map[i] for i in CORNER_IDS])
     except KeyError:
         return None
-
-    def get_point(rank, file):
-        u = (rank + 1.0) / 9.0
-        v = file / 7.0
-        a_rail_point = m1 + u * (m0 - m1)
-        h_rail_point = m3 + u * (m2 - m3)
-        return a_rail_point + v * (h_rail_point - a_rail_point)
-
-    # Interpolate the board corners from the four marker centers.
-    return np.float32(
-        [
-            get_point(7.5, -0.5),
-            get_point(7.5, 7.5),
-            get_point(-0.5, 7.5),
-            get_point(-0.5, -0.5),
-        ]
-    )
-
-
-def create_aruco_detector():
-    aruco = getattr(cv, "aruco", None)
-    if aruco is None:
-        raise RuntimeError("OpenCV was built without ArUco support")
-
-    if hasattr(aruco, "getPredefinedDictionary"):
-        aruco_dict = aruco.getPredefinedDictionary(aruco.DICT_4X4_50)
-    else:
-        aruco_dict = aruco.Dictionary_get(aruco.DICT_4X4_50)
-    if hasattr(aruco, "DetectorParameters"):
-        aruco_params = aruco.DetectorParameters()
-    else:
-        aruco_params = aruco.DetectorParameters_create()
-
-    if hasattr(aruco, "ArucoDetector"):
-        detector = aruco.ArucoDetector(aruco_dict, aruco_params)
-        return detector.detectMarkers
-
-    return lambda image: aruco.detectMarkers(
-        image,
-        aruco_dict,
-        parameters=aruco_params,
-    )
+    unit_quad = np.float32([[0, 0], [1, 0], [1, 1], [0, 1]])
+    M = cv.getPerspectiveTransform(unit_quad, marker_pts)
+    return cv.perspectiveTransform(np.asarray([positions], dtype=np.float32), M)[0]
 
 
 def generate_fen(matrix):
-    fen_rows = []
+    rows = []
     for row in matrix:
-        empty_count = 0
-        fen_row = ""
+        empty, s = 0, ""
         for piece in row:
             if piece == "empty":
-                empty_count += 1
+                empty += 1
             else:
-                if empty_count > 0:
-                    fen_row += str(empty_count)
-                    empty_count = 0
-                fen_row += piece
+                if empty:
+                    s += str(empty)
+                    empty = 0
+                s += piece
+        if empty:
+            s += str(empty)
+        rows.append(s)
+    return "/".join(rows)
 
-        if empty_count > 0:
-            fen_row += str(empty_count)
-        fen_rows.append(fen_row)
 
-    return "/".join(fen_rows)
+def create_aruco_detector():
+    aruco = cv.aruco
+    aruco_dict = (
+        aruco.getPredefinedDictionary(aruco.DICT_4X4_50)
+        if hasattr(aruco, "getPredefinedDictionary")
+        else aruco.Dictionary_get(aruco.DICT_4X4_50)
+    )
+    params = (
+        aruco.DetectorParameters()
+        if hasattr(aruco, "DetectorParameters")
+        else aruco.DetectorParameters_create()
+    )
+    if hasattr(aruco, "ArucoDetector"):
+        return aruco.ArucoDetector(aruco_dict, params).detectMarkers
+    return lambda img: aruco.detectMarkers(img, aruco_dict, parameters=params)
 
 
 class imrec:
     def __init__(
         self,
         model_path,
-        calib_img_path=(
-            "/home/mates/onlab/src/chess_robot/scripts/imrec/"
-            "latest_image/calib_frame.png"
-        ),
+        calib_img_path="/home/mates/onlab/src/chess_robot/scripts/imrec/latest_image/calib_frame.png",
     ):
-        self.device = torch.device(
-            "cuda" if torch.cuda.is_available() else "cpu"
-        )
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         checkpoint = torch.load(model_path, map_location=self.device)
-        classes = checkpoint["classes"]
-        self.model = ChessResNet(num_classes=len(classes)).to(self.device)
+        self.classes = checkpoint["classes"]
+        self.model = ChessResNet(len(self.classes)).to(self.device)
         self.model.load_state_dict(checkpoint["model_state"])
         self.model.eval()
-        self.classes = classes
         print(f"Model classes loaded: {self.classes}")
 
-        self.transform = transforms.Compose(
-            [
-                transforms.Resize((TILE_SIZE, TILE_SIZE)),
-                transforms.ToTensor(),
-                transforms.Normalize(
-                    [0.485, 0.456, 0.406],
-                    [0.229, 0.224, 0.225],
-                ),
-            ]
-        )
+        self.transform = transforms.Compose([
+            transforms.Resize((TILE_SIZE, TILE_SIZE)),
+            transforms.ToTensor(),
+            transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
+        ])
 
         self._aruco_detector = create_aruco_detector()
+
+        # One-time calibration: map table plane pixels -> robot (X, Y)
         calib_img = cv.imread(calib_img_path)
         if calib_img is None:
-            raise FileNotFoundError(
-                f"Missing calibration image at {calib_img_path}"
-            )
+            raise FileNotFoundError(f"Missing calibration image: {calib_img_path}")
 
-        _, ids, marker_map = self.detect_markers_map(calib_img)
-        if ids is None or len(ids) < 4:
-            detected_ids = [] if ids is None else ids.flatten().tolist()
-            raise ValueError(
-                f"Calibration image must contain ArUco markers 0-3; "
-                f"detected {detected_ids}"
-            )
+        _, _, marker_map = self.detect_markers_map(calib_img)
+        if not all(i in marker_map for i in range(4)):
+            raise ValueError(f"Calibration image missing markers 0-3 (found {sorted(marker_map)})")
 
-        missing_ids = set(range(4)) - marker_map.keys()
-        if missing_ids:
-            raise ValueError(
-                f"Calibration image is missing ArUco markers "
-                f"{sorted(missing_ids)}"
-            )
-
-        self.calib_marker_pixels = np.float32(
-            [marker_map[0], marker_map[1], marker_map[2], marker_map[3]]
-        )
-        self.H_calib, _ = cv.findHomography(
-            self.calib_marker_pixels,
-            ROBOT_MARKER_COORDS,
-        )
+        calib_pixels = np.float32([marker_map[i] for i in range(4)])
+        self.H_calib, _ = cv.findHomography(calib_pixels, ROBOT_MARKER_COORDS)
         if self.H_calib is None:
-            raise RuntimeError(
-                "Could not calculate homography from calibration image"
-            )
+            raise RuntimeError("Failed to compute calibration homography")
 
     def detect_markers_map(self, image):
         corners, ids, _ = self._aruco_detector(image)
@@ -190,109 +122,46 @@ class imrec:
         if src is None:
             return None
 
-        corners, ids, marker_map = self.detect_markers_map(src)
-
-        if ids is None or len(ids) < 4:
+        _, _, marker_map = self.detect_markers_map(src)
+        # Outer edges of the 8x8 board inside the 10x8 virtual marker grid
+        corners = map_board_positions(marker_map, [
+            [-0.5 / 7.0, 0.5 / 9.0],
+            [1.0 + 0.5 / 7.0, 0.5 / 9.0],
+            [1.0 + 0.5 / 7.0, 1.0 - 0.5 / 9.0],
+            [-0.5 / 7.0, 1.0 - 0.5 / 9.0],
+        ])
+        if corners is None:
             return None
 
-        rect = get_board_corners_from_map(marker_map)
-        if rect is None:
-            return None
+        dst = np.float32([[0, 0], [BOARD_SIZE, 0], [BOARD_SIZE, BOARD_SIZE], [0, BOARD_SIZE]])
+        warped = cv.warpPerspective(src, cv.getPerspectiveTransform(corners, dst), (BOARD_SIZE, BOARD_SIZE))
 
-        destination = np.float32(
-            [
-                [0, 0],
-                [BOARD_SIZE, 0],
-                [BOARD_SIZE, BOARD_SIZE],
-                [0, BOARD_SIZE],
-            ]
-        )
-        transform = cv.getPerspectiveTransform(rect, destination)
-        # Match each warped square to the model's 64-pixel input.
-        warped = cv.warpPerspective(
-            src,
-            transform,
-            (BOARD_SIZE, BOARD_SIZE),
-        )
-
-        grid_points = np.linspace(0, BOARD_SIZE, 9).astype(int)
-        board_matrix = []
-
-        for row in range(8):
+        grid = np.linspace(0, BOARD_SIZE, 9).astype(int)
+        board = []
+        for r in range(8):
             row_pieces = []
-            for column in range(8):
-                y1, y2 = grid_points[row], grid_points[row + 1]
-                x1, x2 = grid_points[column], grid_points[column + 1]
-
-                tile = cv.bilateralFilter(
-                    warped[y1:y2, x1:x2],
-                    d=9,
-                    sigmaColor=75,
-                    sigmaSpace=75,
-                )
-                pil_img = Image.fromarray(
-                    cv.cvtColor(tile, cv.COLOR_BGR2RGB)
-                )
-                input_tensor = (
-                    self.transform(pil_img).unsqueeze(0).to(self.device)
-                )
-
+            for c in range(8):
+                tile = cv.bilateralFilter(warped[grid[r]:grid[r + 1], grid[c]:grid[c + 1]], 9, 75, 75)
+                pil_img = Image.fromarray(cv.cvtColor(tile, cv.COLOR_BGR2RGB))
+                tensor = self.transform(pil_img).unsqueeze(0).to(self.device)
                 with torch.no_grad():
-                    logits = self.model(input_tensor)
-                    probs = torch.softmax(logits, dim=1)[0]
-                    _, indices = torch.topk(probs, 1)
-                    row_pieces.append(self.classes[indices[0].item()])
+                    idx = self.model(tensor).argmax(dim=1).item()
+                    row_pieces.append(self.classes[idx])
+            board.append(row_pieces)
 
-            board_matrix.append(row_pieces)
-
-        return generate_fen(board_matrix)
+        return generate_fen(board)
 
     def get_tcp_centers(self, src, marker_map=None):
         if src is None:
             return None
-
         if marker_map is None:
-            _, ids, marker_map = self.detect_markers_map(src)
-            if ids is None or len(ids) < 4:
-                return None
+            _, _, marker_map = self.detect_markers_map(src)
 
-        try:
-            m0, m1, m2, m3 = (
-                marker_map[0],
-                marker_map[1],
-                marker_map[2],
-                marker_map[3],
-            )
-        except KeyError:
+        tile_positions = [[c / 7.0, (r + 1.0) / 9.0] for r in range(8) for c in range(8)]
+        pixel_centers = map_board_positions(marker_map, tile_positions)
+        if pixel_centers is None:
             return None
 
-        current_marker_pixels = np.float32([m0, m1, m2, m3])
-        # Map this frame's marker positions back into calibration pixels.
-        H_board_shift, _ = cv.findHomography(
-            current_marker_pixels,
-            self.calib_marker_pixels,
-        )
-        if H_board_shift is None:
-            return None
-
-        # Apply the calibration-to-robot transform after the board shift.
-        H_active = self.H_calib @ H_board_shift
-        tile_centers_pixel = []
-        for row in range(8):
-            logical_row = 7.0 - row
-            for column in range(8):
-                u = (logical_row + 1.0) / 9.0
-                v = float(column) / 7.0
-                a_rail_point = m1 + u * (m0 - m1)
-                h_rail_point = m3 + u * (m2 - m3)
-                pixel_point = a_rail_point + v * (
-                    h_rail_point - a_rail_point
-                )
-                tile_centers_pixel.append(pixel_point)
-
-        points_array = np.array([tile_centers_pixel], dtype="float32")
-        tcp_points = cv.perspectiveTransform(points_array, H_active)[0]
-
-        return " ".join(
-            [f"{point[0]:.5f},{point[1]:.5f}" for point in tcp_points]
-        )
+        # Fixed camera: H_calib maps any table pixel directly to robot coords
+        tcp_points = cv.perspectiveTransform(pixel_centers[None], self.H_calib)[0]
+        return " ".join(f"{p[0]:.5f},{p[1]:.5f}" for p in tcp_points)
