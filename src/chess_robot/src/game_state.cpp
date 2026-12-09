@@ -65,7 +65,7 @@ Tile GameState::AlgebraicToTile(string alg){
     // alg[0] - 'a': file
     // Added up they are a number 0-63, corresponding to 
     // the tiles idx
-    return indexToTile(( 8 - alg[1] ) * 8 + alg[0] - 'a');
+    return indexToTile(( '8' - alg[1] ) * 8 + alg[0] - 'a');
 
 }
 
@@ -220,29 +220,26 @@ MoveType GameState::getMoveType(Tile fromTile, Tile toTile){
     if(fromPiece.type == KING && diff == 2){
         return QCASTLE;
     }
-
+    // King side castle: diff is -2
     if(fromPiece.type == KING && diff == -2){
         return KCASTLE;
     }
 
-    // If pawn captures with en passsant, the other pawn isnt removed aautomatically 
-    // En passant when pawn moves diagonally to an empty tile
-    else if(fromPiece.type == PAWN && diff % 8 != 0 && getPieceAtTile(toTile).type == NONE){
-        return EN_PASSANT_CAPTURE;
+    // Promotion captures must be classified before ordinary captures.
+    if(fromPiece.type == PAWN){
+        int idx = static_cast<int>(toTile);
+        if(idx <= 7 || idx >= 56){
+            return toPiece.type != NONE ? PROMOTION_CAPTURE : PROMOTION;
+        }
+
+        // En passant moves diagonally to an empty destination.
+        if(diff % 8 != 0 && toPiece.type == NONE){
+            return EN_PASSANT_CAPTURE;
+        }
     }
 
     // Capture is when a piece is moved on top of another
-    else if (toPiece.type != NONE) return CAPTURE;
-
-    // Promotion is when a pawn stands on the first or last rank
-    else if(fromPiece.type == PAWN){
-        int idx = static_cast<int>(toTile);
-        if(idx <= 7 || idx >=56){
-            // Check if piece removal is needed
-            if (toPiece.type != NONE) return PROMOTION_CAPTURE;
-            return PROMOTION;
-        }
-    }
+    if (toPiece.type != NONE) return CAPTURE;
 
     // Normal move is when a piece moves to an empty tile
     return NORMAL;
@@ -455,16 +452,32 @@ void runTests() {
                "8/8/8/8/8/8/8/7n", 
                "8/8/8/8/8/8/8/7n w - - 0 2");
 
-    // --- 12. RIGHTS LOSS: KING MOVE ---
+    // --- 12. WHITE PROMOTION CAPTURE (UNDERPROMOTION) ---
+    gs.reset();
+    gs.FENtoBoard("1r6/P7/8/8/8/8/8/8");
+    gs.fen.activeColor = "w";
+    total++;
+    if (gs.getMoveType(Tile::A7, Tile::B8) == PROMOTION_CAPTURE) {
+        passed++;
+        std::cout << "[PASS] 12: Promotion capture move type\n";
+    } else {
+        std::cout << "[FAIL] 12: Promotion capture move type\n";
+    }
+    gs.move(Tile::A7, Tile::B8, 'n');
+    assertTest("13: White Capture Promotion a7xb8=N",
+               "1N6/8/8/8/8/8/8/8",
+               "1N6/8/8/8/8/8/8/8 b - - 0 1");
+
+    // --- 14. RIGHTS LOSS: KING MOVE ---
     gs.reset();
     gs.move(Tile::E1, Tile::E2);
     // Note: FEN rank 7 (white) is index 48-55. King moved from 60 to 52. 
     // Starting Rank 2 (index 48-55) is PPPPPPPP. At 52 (E2) it's now PPPPKPPP.
-    assertTest("12: King Move (Rights Loss)", 
+    assertTest("14: King Move (Rights Loss)", 
                "rnbqkbnr/pppppppp/8/8/8/8/PPPPKPPP/RNBQ1BNR", 
                "rnbqkbnr/pppppppp/8/8/8/8/PPPPKPPP/RNBQ1BNR b kq - 0 1");
 
-    // --- 13. RIGHTS LOSS: ROOK CAPTURED ---
+    // --- 15. RIGHTS LOSS: ROOK CAPTURED ---
     gs.reset();
     gs.FENtoBoard("r3k2r/8/8/8/8/8/8/R3K2R");
     gs.fen.castling = "KQkq";
@@ -472,7 +485,7 @@ void runTests() {
     gs.fen.activeColor = "w";
     gs.move(Tile::D4, Tile::A8); // Bishop takes Black Rook on a8
     // Resulting castling: White can castle (KQ), Black lost Queenside (q) but kept Kingside (k)
-    assertTest("13: Rook Captured (Rights Loss)", 
+    assertTest("15: Rook Captured (Rights Loss)", 
                "B3k2r/8/8/8/8/8/8/R3K2R", 
                "B3k2r/8/8/8/8/8/8/R3K2R b KQk - 0 1");
 

@@ -21,7 +21,6 @@ private:
 
     static const geometry_msgs::msg::Point HOME_POS;
     static const geometry_msgs::msg::Point CAMERA_POS;
-    static const geometry_msgs::msg::Point GRAVEYARD_POS;
     static const double GRIP_HEIGHT;
 
     std::vector<geometry_msgs::msg::Point> board_coordinates_;
@@ -30,6 +29,8 @@ public:
     ChessRobotController();
     void runDebug();
     void run_chess_game();
+    void executeUserMove();
+    geometry_msgs::msg::Point getReservePos(bool useSecondSpot = false);
     
     std::string request(std::string type);
     

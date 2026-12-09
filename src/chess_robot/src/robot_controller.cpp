@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cctype>
 #include <geometry_msgs/msg/detail/point__struct.hpp>
 #include <iostream>
 
@@ -39,15 +40,6 @@ const geometry_msgs::msg::Point ChessRobotController::CAMERA_POS = [](){
     p.x = 0.19382;
     p.y = -0.22495;
     p.z = 0.19537;
-    return p;
-}();
-
-// TODO 
-const geometry_msgs::msg::Point ChessRobotController::GRAVEYARD_POS = [](){
-    geometry_msgs::msg::Point p;
-    p.x = 0.30;
-    p.y = 0.00;
-    p.z = 0.40;
     return p;
 }();
 
@@ -95,7 +87,7 @@ void ChessRobotController::run_chess_game()
             std::string newFen = this->gs.buildFEN();
 
             // Step 4: ask engine for best move
-            engine.sendCommand("position fen " + newBoard); 
+            engine.sendCommand("position fen " + newFen); 
             engine.sendCommand("go depth 15"); 
         }
 
@@ -133,8 +125,48 @@ void ChessRobotController::run_chess_game()
             Tile toTile = this->gs.AlgebraicToTile(bestmove.substr(2,2));
             MoveType type = this->gs.getMoveType(fromTile, toTile);
 
-            // Step 6: make blacks move in GameState
-            this->gs.move(fromTile, toTile);
+            std::string fromSquare = this->gs.tileToAlgebraic(fromTile);
+            std::string toSquare = this->gs.tileToAlgebraic(toTile);
+            for (char& squareChar : fromSquare) {
+                squareChar = static_cast<char>(std::toupper(static_cast<unsigned char>(squareChar)));
+            }
+            for (char& squareChar : toSquare) {
+                squareChar = static_cast<char>(std::toupper(static_cast<unsigned char>(squareChar)));
+            }
+
+            char promotionPiece = 'q';
+            std::string promotionName = "queen";
+            if (bestmove.size() > 4) {
+                switch (std::tolower(static_cast<unsigned char>(bestmove[4]))) {
+                    case 'r': promotionPiece = 'r'; promotionName = "rook"; break;
+                    case 'b': promotionPiece = 'b'; promotionName = "bishop"; break;
+                    case 'n': promotionPiece = 'n'; promotionName = "knight"; break;
+                    default: promotionPiece = 'q'; promotionName = "queen"; break;
+                }
+            }
+
+            if (type == MoveType::PROMOTION || type == MoveType::PROMOTION_CAPTURE) {
+                std::cout << "Prepare the promotion to " << promotionName << " from "
+                          << fromSquare << " to " << toSquare << "? [y/N]: " << std::flush;
+            } else {
+                std::cout << "Prepare the move from " << fromSquare << " to "
+                          << toSquare << "? [y/N]: " << std::flush;
+            }
+
+            std::string confirmation;
+            if (!(std::cin >> confirmation)) {
+                RCLCPP_ERROR(this->get_logger(), "Unable to read move confirmation.");
+                return;
+            }
+            if (confirmation != "y" && confirmation != "Y") {
+                RCLCPP_INFO(this->get_logger(), "Engine move canceled by operator.");
+                continue;
+            }
+
+            // Apply the engine move to GameState only after operator confirmation.
+            this->gs.move(fromTile, toTile,
+                          (type == MoveType::PROMOTION || type == MoveType::PROMOTION_CAPTURE)
+                              ? promotionPiece : ' ');
 
             // Step 7: make the physical move
             executeMove(fromTile, toTile, type);
@@ -181,6 +213,25 @@ std::vector<geometry_msgs::msg::Point> ChessRobotController::pixelsToTCP(std::st
     return coords;
 }
 
+geometry_msgs::msg::Point ChessRobotController::getReservePos(bool useSecondSpot) {
+    const std::string topSquare = useSecondSpot ? "c8" : "b8";
+    const std::string belowSquare = useSecondSpot ? "c7" : "b7";
+    int top_idx = static_cast<int>(this->gs.AlgebraicToTile(topSquare));
+    int below_idx = static_cast<int>(this->gs.AlgebraicToTile(belowSquare));
+
+    geometry_msgs::msg::Point top = this->board_coordinates_[top_idx];
+    geometry_msgs::msg::Point below = this->board_coordinates_[below_idx];
+
+    geometry_msgs::msg::Point reserve;
+    reserve.x = top.x + (top.x - below.x);
+    reserve.y = top.y + (top.y - below.y);
+    reserve.z = GRIP_HEIGHT;
+
+    RCLCPP_INFO(this->get_logger(), "Reserve pos from %s/%s: (%.4f, %.4f)",
+                topSquare.c_str(), belowSquare.c_str(), reserve.x, reserve.y);
+    return reserve;
+}
+
 void ChessRobotController::executeMove(Tile fromTile, Tile toTile, MoveType type){
 
     int from_idx = static_cast<int>(fromTile);
@@ -197,7 +248,7 @@ void ChessRobotController::executeMove(Tile fromTile, Tile toTile, MoveType type
         }
         case MoveType::CAPTURE: {
             // Remove piece then place
-            move_piece(to_pt, GRAVEYARD_POS);
+            move_piece(to_pt, getReservePos());
             move_piece(from_pt, to_pt);
             break;
         }
@@ -214,25 +265,66 @@ void ChessRobotController::executeMove(Tile fromTile, Tile toTile, MoveType type
             break;
         }
         case MoveType::PROMOTION: {
-            // 
+            move_piece(getReservePos(), to_pt);
+            move_piece(from_pt, getReservePos());
             break;
         }
-         case MoveType::PROMOTION_CAPTURE: {
-            //
+        case MoveType::PROMOTION_CAPTURE: {
+            move_piece(to_pt, getReservePos(true));
+            move_piece(getReservePos(), to_pt);
+            move_piece(from_pt, getReservePos());
             break;
         }
         case MoveType::EN_PASSANT_CAPTURE: {
             // Move pawn then remove behind
             move_piece(from_pt, to_pt);
-            move_piece(board_coordinates_[static_cast<int>(toTile)-8],GRAVEYARD_POS);
+            move_piece(board_coordinates_[static_cast<int>(toTile)-8], getReservePos());
             break;
         }
-
-        // Return home
-        movel(HOME_POS, HOME_POS.z, DOWN_ORIENTATION);
-
     }
 
+    movel(HOME_POS, HOME_POS.z, DOWN_ORIENTATION);
+}
+
+void ChessRobotController::executeUserMove() {
+    std::string from_str, to_str;
+
+    std::cout << "Enter source (a1-h8 or 'res'): ";
+    std::cin >> from_str;
+    std::cout << "Enter target (a1-h8 or 'res'): ";
+    std::cin >> to_str;
+
+    auto isValidInput = [](const std::string& value) {
+        if (value == "res") return true;
+        return value.length() == 2 &&
+               (value[0] >= 'a' && value[0] <= 'h') &&
+               (value[1] >= '1' && value[1] <= '8');
+    };
+
+    if (!isValidInput(from_str) || !isValidInput(to_str)) {
+        RCLCPP_ERROR(this->get_logger(), "Invalid input. Use algebraic notation (a1-h8) or 'res'.");
+        return;
+    }
+
+    std::string centers = request("centers");
+    if (centers.empty()) {
+        RCLCPP_ERROR(this->get_logger(), "Failed to retrieve tile centers from the latest image.");
+        return;
+    }
+    this->board_coordinates_ = pixelsToTCP(centers);
+
+    auto resolvePoint = [&](const std::string& value) -> geometry_msgs::msg::Point {
+        if (value == "res") return getReservePos();
+        Tile tile = this->gs.AlgebraicToTile(value);
+        return this->board_coordinates_[static_cast<int>(tile)];
+    };
+
+    geometry_msgs::msg::Point from_pt = resolvePoint(from_str);
+    geometry_msgs::msg::Point to_pt = resolvePoint(to_str);
+
+    RCLCPP_INFO(this->get_logger(), "Moving piece from %s to %s...", from_str.c_str(), to_str.c_str());
+    move_piece(from_pt, to_pt);
+    movel_home_pos();
 }
 
 void ChessRobotController::set_gripper(int width, int force){
@@ -387,6 +479,7 @@ void ChessRobotController::runDebug(){
                   << "6. Open gripper\n"
                   << "7. Close gripper\n"
                   << "8. Test move\n"
+                  << "9. Execute user move\n"
                   << "0. Exit\n"
                   << "Choice: " << std::flush;
 
@@ -422,11 +515,17 @@ void ChessRobotController::runDebug(){
             case 8:
             {
                 auto centers = request("centers");
-                if (centers.empty()) RCLCPP_ERROR(this->get_logger(), "Vision frame dropped. Aborting move execution.");
+                if (centers.empty()){
+                    RCLCPP_ERROR(this->get_logger(), "Vision frame dropped. Aborting move execution.");
+                    break;
+                } 
                 this->board_coordinates_ = pixelsToTCP(centers);
                 move_piece(board_coordinates_[0], board_coordinates_[63]);
                 break;
             }
+            case 9:
+                executeUserMove();
+                break;
 
             case 0:
                 RCLCPP_INFO(this->get_logger(), "Debug movement test stopped.");
