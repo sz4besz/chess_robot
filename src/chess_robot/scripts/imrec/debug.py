@@ -23,6 +23,7 @@ LATEST_IMAGE = os.path.join(BASE_PATH, "latest_image", "latest_frame.png")
 EXPECTED_FENS = {
     "calib_frame_backup.png": "8/8/8/8/8/8/8/8",
     "calib_frame.png": "8/8/8/8/8/8/8/8",
+    "latest_frame.png": "8/8/8/8/8/8/8/8",
 }
 MARKER_IDS = (0, 1, 2, 3)
 BOARD_CORNER_MARKER_IDS = (0, 2, 3, 1)

@@ -19,32 +19,32 @@
 #include <std_srvs/srv/trigger.hpp>
 
 
-const char DOWN_ORIENTATION[] = ", 2.219, -2.261, 0]";
-const char CAMERA_ORIENTATION[] = ", 2.398, -2.377, 2.468]";
-const int WAIT_SECONDS = 3;
-const int MOVE_WAIT_SECONDS = 5;
+const char DOWN_ORIENTATION[] = ", 2.20736, -2.19195, 0.01793]";
+const char CAMERA_ORIENTATION[] = ", -1.14477, 1.17878, -1.15330]";
+const int WAIT_SECONDS = 2;
+const int MOVE_WAIT_SECONDS = 2;
 const int OPEN = 40;
-const int CLOSE = 5;
+const int CLOSE = 0;
 const int FORCE = 20;
 
 const geometry_msgs::msg::Point ChessRobotController::HOME_POS = [](){
     geometry_msgs::msg::Point p;
-    p.x = -0.09272;
-    p.y = -0.22588;
-    p.z = -0.09735;
+p.x = -0.12244;
+p.y = -0.40907;
+p.z = -0.13672;
     return p;
 }();
 
 const geometry_msgs::msg::Point ChessRobotController::CAMERA_POS = [](){
     geometry_msgs::msg::Point p;
-    p.x = 0.19382;
-    p.y = -0.22495;
-    p.z = 0.19537;
+    p.x = 0.21175;
+    p.y = -0.38673;
+    p.z = 0.18453;
     return p;
 }();
 
-const double ChessRobotController::GRIP_HEIGHT = -0.1818;
-
+const double ChessRobotController::GRIP_HEIGHT = -0.1836;
+const double ChessRobotController::RELEASE_HEIGHT = -0.1786;
 
 
 
@@ -61,42 +61,86 @@ ChessRobotController::ChessRobotController() :  Node("chess_robot_controller"), 
 
 void ChessRobotController::run_chess_game() 
 {
-    this->engine = EngineClient("127.0.0.1", 9000);
-    
     std::cout << "Set ELO of robot: ";
     int elo = 1200;
     std::cin >> elo;
-    engine.setElo(elo);
+    std::cin.ignore();
+    if (!engine.setElo(elo)) {
+        RCLCPP_ERROR(this->get_logger(), "Could not configure Stockfish.");
+        return;
+    }
+    RCLCPP_INFO(this->get_logger(), "Chess game started (ELO %d).", elo);
 
+    bool checkmate = false;
+    bool waitingForTrigger = true;
 
     while(rclcpp::ok()) {
         
-        std::string line = engine.readLine();
-        // Step 1: wait for input
+        std::string line;
+        if (waitingForTrigger) {
+            std::cout << "Press Enter to start the next cycle (or q to quit): " << std::flush;
+            if (!std::getline(std::cin, line) || line == "q" || line == "Q") break;
+            line = "TRIGGER";
+            RCLCPP_INFO(this->get_logger(), "Waiting for operator to start the next cycle.");
+        } else {
+            line = engine.readLine();
+            if (line.empty()) {
+                RCLCPP_ERROR(this->get_logger(), "Stockfish connection closed while waiting for a response.");
+                return;
+            }
+        }
+
         if(line.empty()) continue;
 
         
         if(line.find("TRIGGER") != std::string::npos){
+            waitingForTrigger = false;
+            checkmate = false;
 
             // Step 2: request new board state
+            RCLCPP_INFO(this->get_logger(), "Moving to camera position and capturing the board.");
             std::string newBoard = take_picture();
             RCLCPP_INFO(this->get_logger(), "FEN: %s", newBoard.c_str());
 
             // Step 3: detect move, make fen updates
-            this->gs.detectMove(newBoard);
+            if (newBoard != this->gs.getBoard()) {
+                this->gs.detectMove(newBoard);
+            }
             std::string newFen = this->gs.buildFEN();
 
             // Step 4: ask engine for best move
             engine.sendCommand("position fen " + newFen); 
             engine.sendCommand("go depth 15"); 
+            RCLCPP_INFO(this->get_logger(), "Waiting for Stockfish to calculate a move.");
+        }
+
+        if (line.find(" score mate 0") != std::string::npos) {
+            checkmate = true;
         }
 
         if(line.find("bestmove") != std::string::npos) {
+            waitingForTrigger = true;
             // Step 4: Engine responds 
             RCLCPP_INFO(this->get_logger(), "Engine move found: %s", line.c_str());
             
-            if (line.length() < 13 || line.find("(none)") != std::string::npos) {
-                RCLCPP_INFO(this->get_logger(), "Game over or no move available.");
+            if (line.find("(none)") != std::string::npos) {
+                if (checkmate) {
+                    RCLCPP_INFO(this->get_logger(), "Checkmate.");
+                } else if (this->gs.fen.halfMove >= 150) {
+                    RCLCPP_INFO(this->get_logger(), "Draw by the 75-move rule.");
+                } else {
+                    RCLCPP_INFO(this->get_logger(), "Stalemate.");
+                }
+                break;
+            }
+
+            if (this->gs.fen.halfMove >= 150) {
+                RCLCPP_INFO(this->get_logger(), "Draw by the 75-move rule.");
+                break;
+            }
+
+            if (line.length() < 13) {
+                RCLCPP_INFO(this->get_logger(), "Invalid or incomplete engine move.");
                 continue; // Skip execution
             }
 
@@ -118,6 +162,7 @@ void ChessRobotController::run_chess_game()
                 RCLCPP_ERROR(this->get_logger(), "Vision frame dropped. Aborting move execution.");
                 continue; 
 }
+            RCLCPP_INFO(this->get_logger(), "Requesting board-square coordinates.");
             this->board_coordinates_ = pixelsToTCP(centers);
             
             // Step 6: parse the move type
@@ -152,9 +197,10 @@ void ChessRobotController::run_chess_game()
                 std::cout << "Prepare the move from " << fromSquare << " to "
                           << toSquare << "? [y/N]: " << std::flush;
             }
+                    RCLCPP_INFO(this->get_logger(), "Waiting for operator move confirmation.");
 
             std::string confirmation;
-            if (!(std::cin >> confirmation)) {
+            if (!std::getline(std::cin, confirmation)) {
                 RCLCPP_ERROR(this->get_logger(), "Unable to read move confirmation.");
                 return;
             }
@@ -170,6 +216,13 @@ void ChessRobotController::run_chess_game()
 
             // Step 7: make the physical move
             executeMove(fromTile, toTile, type);
+                RCLCPP_INFO(this->get_logger(), "Executing move %s to %s.",
+                            fromSquare.c_str(), toSquare.c_str());
+
+            if (this->gs.fen.halfMove >= 150) {
+                RCLCPP_INFO(this->get_logger(), "Draw by the 75-move rule.");
+                break;
+            }
             
     }
            
@@ -342,8 +395,8 @@ void ChessRobotController::movel(geometry_msgs::msg::Point pt, float height, std
 
     std::string script = "def move():\n";
     
-    script += "movel(p[" + x + ", " + y + ", " + z + orientation + ", a = 1.2, v=0.1, r=0)\n"; 
-    script += "end\n";
+    script += "movel(p[" + x + ", " + y + ", " + z + orientation + ", a = 0.5, v=0.2, r=0)\n"; 
+    script += "end\nmove()\n";
 
     std_msgs::msg::String msg;
     msg.data = script;
@@ -359,8 +412,8 @@ void ChessRobotController::movel_home_pos(){
 
     std::string script = "def move():\n";
     
-    script += "movel(p[" + x + ", " + y + ", " + z + DOWN_ORIENTATION + ", a = 1.2, v=0.1, r=0)\n"; 
-    script += "end\n";
+    script += "movel(p[" + x + ", " + y + ", " + z + DOWN_ORIENTATION + ", a = 0.5 v=0.5, r=0)\n"; 
+    script += "end\nmove()\n";
 
     std_msgs::msg::String msg;
     msg.data = script;
@@ -395,7 +448,7 @@ void ChessRobotController::move_piece(geometry_msgs::msg::Point from_pt, geometr
     std::this_thread::sleep_for(std::chrono::seconds(WAIT_SECONDS));
 
     // Descend to drop
-    movel(to_pt, GRIP_HEIGHT + 0.02, DOWN_ORIENTATION);
+    movel(to_pt, RELEASE_HEIGHT, DOWN_ORIENTATION);
     std::this_thread::sleep_for(std::chrono::seconds(WAIT_SECONDS));
 
     // OPEN GRIPPER to drop piece
@@ -414,8 +467,8 @@ void ChessRobotController::movej(geometry_msgs::msg::Point pt, float height, std
     std::string z = std::to_string(height);
 
     std::string script = "def move():\n";
-    script += "  movej(p[" + x + ", " + y + ", " + z + orientation + ", a=1.0, v=0.2, r=0)\n"; 
-    script += "end\n";
+    script += "  movej(p[" + x + ", " + y + ", " + z + orientation + ", a=0.5, v=0.5, r=0)\n"; 
+    script += "end\nmove()\n";
 
     std_msgs::msg::String msg;
     msg.data = script;
@@ -426,7 +479,7 @@ void ChessRobotController::movej_camera_pos() {
 
     // Return home
     movel(HOME_POS, HOME_POS.z, DOWN_ORIENTATION);
-    std::this_thread::sleep_for(std::chrono::seconds(MOVE_WAIT_SECONDS));
+    std::this_thread::sleep_for(std::chrono::seconds(WAIT_SECONDS));
 
     // Move back camera
     movej(CAMERA_POS, CAMERA_POS.z, CAMERA_ORIENTATION);
@@ -442,7 +495,7 @@ void ChessRobotController::movej_home_pos() {
 std::string ChessRobotController::take_picture(){
 
     movej_camera_pos();
-    std::this_thread::sleep_for(std::chrono::seconds(MOVE_WAIT_SECONDS + 1));
+    std::this_thread::sleep_for(std::chrono::seconds(5));
 
     std::string board = request("board");
     std::this_thread::sleep_for(std::chrono::seconds(WAIT_SECONDS));
@@ -480,6 +533,9 @@ void ChessRobotController::runDebug(){
                   << "7. Close gripper\n"
                   << "8. Test move\n"
                   << "9. Execute user move\n"
+                  << "10. Set full FEN\n"
+                  << "11. Reset game state\n"
+                  << "12. Start chess game\n"
                   << "0. Exit\n"
                   << "Choice: " << std::flush;
 
@@ -525,6 +581,42 @@ void ChessRobotController::runDebug(){
             }
             case 9:
                 executeUserMove();
+                break;
+            case 10:
+            {
+                std::cin.ignore(10000, '\n');
+                std::cout << "Enter full FEN: " << std::flush;
+                std::string fullFen;
+                if (!std::getline(std::cin, fullFen)) {
+                    RCLCPP_WARN(this->get_logger(), "Could not read FEN input.");
+                    break;
+                }
+
+                std::istringstream fenInput(fullFen);
+                std::string position;
+                std::string activeColor;
+                std::string castling;
+                std::string enPassant;
+                int halfMove = 0;
+                int fullMove = 1;
+                fenInput >> position >> activeColor >> castling >> enPassant >> halfMove >> fullMove;
+
+                this->gs.FENtoBoard(position);
+                this->gs.fen.pos = position;
+                this->gs.fen.activeColor = activeColor;
+                this->gs.fen.castling = castling;
+                this->gs.fen.enPassant = enPassant;
+                this->gs.fen.halfMove = halfMove;
+                this->gs.fen.fullMove = fullMove;
+                RCLCPP_INFO(this->get_logger(), "Game state set to: %s", this->gs.buildFEN().c_str());
+                break;
+            }
+            case 11:
+                this->gs.reset();
+                RCLCPP_INFO(this->get_logger(), "Game state reset to the default position.");
+                break;
+            case 12:
+                run_chess_game();
                 break;
 
             case 0:

@@ -78,6 +78,39 @@ class RemoteGripper(Node):
             rclpy.spin_once(self, timeout_sec=min(remaining, 0.1))
         return self._status
 
+    def wait_until_idle(self, timeout: float = 10.0) -> Optional[OnRobotRGInput]:
+        """Wait for the gripper to accept a new motion command."""
+        deadline = time.monotonic() + timeout
+        while True:
+            if self._status is not None and not self._status.busy:
+                return self._status
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            rclpy.spin_once(self, timeout_sec=min(remaining, 0.1))
+
+    def wait_for_width(
+        self,
+        width: int,
+        timeout: float = 15.0,
+        tolerance: int = 10,
+    ) -> Optional[OnRobotRGInput]:
+        """Wait for an idle status reporting the requested width."""
+        self._status = None
+        deadline = time.monotonic() + timeout
+        while True:
+            status = self._status
+            if (
+                status is not None
+                and not status.busy
+                and abs(status.grip_width - width) <= tolerance
+            ):
+                return status
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            rclpy.spin_once(self, timeout_sec=min(remaining, 0.1))
+
     def _status_callback(self, status: OnRobotRGInput) -> None:
         self._status = status
 

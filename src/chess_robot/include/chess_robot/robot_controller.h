@@ -22,6 +22,7 @@ private:
     static const geometry_msgs::msg::Point HOME_POS;
     static const geometry_msgs::msg::Point CAMERA_POS;
     static const double GRIP_HEIGHT;
+    static const double RELEASE_HEIGHT;
 
     std::vector<geometry_msgs::msg::Point> board_coordinates_;
 
