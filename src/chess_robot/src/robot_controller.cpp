@@ -73,6 +73,7 @@ void ChessRobotController::run_chess_game()
 
     bool checkmate = false;
     bool waitingForTrigger = true;
+    GameState backupState = this->gs;
 
     while(rclcpp::ok()) {
         
@@ -96,6 +97,7 @@ void ChessRobotController::run_chess_game()
         if(line.find("TRIGGER") != std::string::npos){
             waitingForTrigger = false;
             checkmate = false;
+            backupState = this->gs;
 
             // Step 2: request new board state
             RCLCPP_INFO(this->get_logger(), "Moving to camera position and capturing the board.");
@@ -180,44 +182,36 @@ void ChessRobotController::run_chess_game()
             }
 
             char promotionPiece = 'q';
-            std::string promotionName = "queen";
             if (bestmove.size() > 4) {
                 switch (std::tolower(static_cast<unsigned char>(bestmove[4]))) {
-                    case 'r': promotionPiece = 'r'; promotionName = "rook"; break;
-                    case 'b': promotionPiece = 'b'; promotionName = "bishop"; break;
-                    case 'n': promotionPiece = 'n'; promotionName = "knight"; break;
-                    default: promotionPiece = 'q'; promotionName = "queen"; break;
+                    case 'r': promotionPiece = 'r'; break;
+                    case 'b': promotionPiece = 'b'; break;
+                    case 'n': promotionPiece = 'n'; break;
+                    default: promotionPiece = 'q'; break;
                 }
             }
 
-            if (type == MoveType::PROMOTION || type == MoveType::PROMOTION_CAPTURE) {
-                std::cout << "Prepare the promotion to " << promotionName << " from "
-                          << fromSquare << " to " << toSquare << "? [y/N]: " << std::flush;
-            } else {
-                std::cout << "Prepare the move from " << fromSquare << " to "
-                          << toSquare << "? [y/N]: " << std::flush;
-            }
-                    RCLCPP_INFO(this->get_logger(), "Waiting for operator move confirmation.");
-
-            std::string confirmation;
-            if (!std::getline(std::cin, confirmation)) {
-                RCLCPP_ERROR(this->get_logger(), "Unable to read move confirmation.");
-                return;
-            }
-            if (confirmation != "y" && confirmation != "Y") {
-                RCLCPP_INFO(this->get_logger(), "Engine move canceled by operator.");
-                continue;
-            }
-
-            // Apply the engine move to GameState only after operator confirmation.
+            // Apply the engine move before executing it physically.
             this->gs.move(fromTile, toTile,
                           (type == MoveType::PROMOTION || type == MoveType::PROMOTION_CAPTURE)
                               ? promotionPiece : ' ');
 
             // Step 7: make the physical move
             executeMove(fromTile, toTile, type);
-                RCLCPP_INFO(this->get_logger(), "Executing move %s to %s.",
-                            fromSquare.c_str(), toSquare.c_str());
+            RCLCPP_INFO(this->get_logger(), "Executing move %s to %s.",
+                        fromSquare.c_str(), toSquare.c_str());
+
+            std::string confirmation;
+            std::cout << "Move accepted? [Y/N]: " << std::flush;
+            if (!std::getline(std::cin, confirmation)) {
+                RCLCPP_ERROR(this->get_logger(), "Unable to read move acceptance.");
+                this->gs = backupState;
+                return;
+            }
+            if (confirmation != "y" && confirmation != "Y") {
+                RCLCPP_WARN(this->get_logger(), "Move rejected; restoring the saved board state.");
+                this->gs = backupState;
+            }
 
             if (this->gs.fen.halfMove >= 150) {
                 RCLCPP_INFO(this->get_logger(), "Draw by the 75-move rule.");
@@ -258,7 +252,7 @@ std::vector<geometry_msgs::msg::Point> ChessRobotController::pixelsToTCP(std::st
         size_t comma = token.find(',');
         
         // Directly assign the physical coordinates
-        coords[i].x = std::stod(token.substr(0, comma));
+        coords[i].x = std::stod(token.substr(0, comma)) + 0.005;
         coords[i].y = std::stod(token.substr(comma + 1));
         coords[i].z = GRIP_HEIGHT;
     }
@@ -266,9 +260,9 @@ std::vector<geometry_msgs::msg::Point> ChessRobotController::pixelsToTCP(std::st
     return coords;
 }
 
-geometry_msgs::msg::Point ChessRobotController::getReservePos(bool useSecondSpot) {
-    const std::string topSquare = useSecondSpot ? "c8" : "b8";
-    const std::string belowSquare = useSecondSpot ? "c7" : "b7";
+geometry_msgs::msg::Point ChessRobotController::getReservePos(bool usePromotionSpot) {
+    const std::string topSquare = usePromotionSpot ? "c8" : "b8";
+    const std::string belowSquare = usePromotionSpot ? "c7" : "b7";
     int top_idx = static_cast<int>(this->gs.AlgebraicToTile(topSquare));
     int below_idx = static_cast<int>(this->gs.AlgebraicToTile(belowSquare));
 
@@ -318,14 +312,14 @@ void ChessRobotController::executeMove(Tile fromTile, Tile toTile, MoveType type
             break;
         }
         case MoveType::PROMOTION: {
-            move_piece(getReservePos(), to_pt);
-            move_piece(from_pt, getReservePos());
+            move_piece(getReservePos(true), to_pt);
+            move_piece(from_pt, getReservePos(true));
             break;
         }
         case MoveType::PROMOTION_CAPTURE: {
-            move_piece(to_pt, getReservePos(true));
-            move_piece(getReservePos(), to_pt);
-            move_piece(from_pt, getReservePos());
+            move_piece(to_pt, getReservePos());
+            move_piece(getReservePos(true), to_pt);
+            move_piece(from_pt, getReservePos(true));
             break;
         }
         case MoveType::EN_PASSANT_CAPTURE: {

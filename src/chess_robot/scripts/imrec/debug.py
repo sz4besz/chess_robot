@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import argparse
+import glob
 import os
 
 import cv2 as cv
@@ -23,7 +24,7 @@ LATEST_IMAGE = os.path.join(BASE_PATH, "latest_image", "latest_frame.png")
 EXPECTED_FENS = {
     "calib_frame_backup.png": "8/8/8/8/8/8/8/8",
     "calib_frame.png": "8/8/8/8/8/8/8/8",
-    "latest_frame.png": "8/8/8/8/8/8/8/8",
+    "latest_frame.png": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR",
 }
 MARKER_IDS = (0, 1, 2, 3)
 BOARD_CORNER_MARKER_IDS = (0, 2, 3, 1)
@@ -128,6 +129,95 @@ def get_marker_tcp_points(marker_map, vision):
     }
 
 
+def get_rigid_marker_model():
+    measured = {
+        marker_id: np.asarray(ROBOT_MARKER_COORDS[marker_id], dtype=np.float64)
+        for marker_id in MARKER_IDS
+    }
+
+    file_edges = np.asarray([
+        measured[2] - measured[0],
+        measured[3] - measured[1],
+    ])
+    rank_edges = np.asarray([
+        measured[1] - measured[0],
+        measured[3] - measured[2],
+    ])
+    file_vector = np.mean(file_edges, axis=0)
+    rank_vector = np.mean(rank_edges, axis=0)
+    file_axis = file_vector / np.linalg.norm(file_vector)
+    rank_axis = rank_vector - np.dot(rank_vector, file_axis) * file_axis
+    rank_axis /= np.linalg.norm(rank_axis)
+    if np.dot(rank_axis, rank_vector) < 0:
+        rank_axis = -rank_axis
+
+    width = np.mean(np.linalg.norm(file_edges, axis=1))
+    height = np.mean(np.linalg.norm(rank_edges, axis=1))
+    center = np.mean(list(measured.values()), axis=0)
+    half_file = file_axis * width / 2
+    half_rank = rank_axis * height / 2
+
+    return {
+        0: center - half_file - half_rank,
+        2: center + half_file - half_rank,
+        3: center + half_file + half_rank,
+        1: center - half_file + half_rank,
+    }
+
+
+def fit_rigid_transform(source_points, measured_points):
+    source_points = np.asarray(source_points, dtype=np.float64)
+    measured_points = np.asarray(measured_points, dtype=np.float64)
+    source_center = np.mean(source_points, axis=0)
+    measured_center = np.mean(measured_points, axis=0)
+    covariance = (source_points - source_center).T @ (
+        measured_points - measured_center
+    )
+    u, _, vt = np.linalg.svd(covariance)
+    rotation = vt.T @ u.T
+    if np.linalg.det(rotation) < 0:
+        vt[-1, :] *= -1
+        rotation = vt.T @ u.T
+
+    translation = measured_center - rotation @ source_center
+    fitted_points = source_points @ rotation.T + translation
+    residuals = np.linalg.norm(measured_points - fitted_points, axis=1)
+    return rotation, translation, fitted_points, residuals
+
+
+def get_rigid_tcp_centers(marker_map, vision):
+    pixel_centers = get_tile_centers(marker_map)
+    if pixel_centers is None:
+        return None, None, None
+
+    reference_markers = get_rigid_marker_model()
+    measured_markers = get_marker_tcp_points(marker_map, vision)
+    source_points = np.asarray(
+        [reference_markers[marker_id] for marker_id in MARKER_IDS]
+    )
+    measured_points = np.asarray(
+        [measured_markers[marker_id] for marker_id in MARKER_IDS]
+    )
+    rotation, translation, _, residuals = fit_rigid_transform(
+        source_points,
+        measured_points,
+    )
+
+    tile_points = []
+    for row in range(8):
+        for column in range(8):
+            point = (
+                reference_markers[0]
+                + (column / 7.0)
+                * (reference_markers[2] - reference_markers[0])
+                + ((row + 1.0) / 9.0)
+                * (reference_markers[1] - reference_markers[0])
+            )
+            tile_points.append(rotation @ point + translation)
+
+    return pixel_centers, np.asarray(tile_points), residuals
+
+
 def parse_tcp_payload(payload):
     if not payload:
         return None
@@ -208,7 +298,13 @@ def render_tcp_overlay(
     return canvas
 
 
-def process_batch_image(image_path, vision, output_dir, output_name=None):
+def process_batch_image(
+    image_path,
+    vision,
+    output_dir,
+    output_name=None,
+    max_marker_residual_mm=3.0,
+):
     image_name = os.path.basename(image_path)
     if output_name is None:
         output_name = os.path.splitext(image_name)[0]
@@ -231,13 +327,18 @@ def process_batch_image(image_path, vision, output_dir, output_name=None):
     if pixel_centers is None:
         raise RuntimeError(f"[{image_name}] Could not calculate tile centers")
 
-    tcp_points = get_tcp_points(marker_map, vision)
+    projective_tcp_points = get_tcp_points(marker_map, vision)
+    if projective_tcp_points is None:
+        raise RuntimeError(f"[{image_name}] Could not calculate projective TCP centers")
+    pixel_centers, tcp_points, residuals = get_rigid_tcp_centers(marker_map, vision)
     if tcp_points is None:
-        raise RuntimeError(f"[{image_name}] Could not calculate TCP centers")
+        raise RuntimeError(f"[{image_name}] Could not calculate rigid-fit TCP centers")
     if len(tcp_points) != 64:
         raise RuntimeError(
             f"[{image_name}] Expected 64 TCP centers, got {len(tcp_points)}"
         )
+    if not np.all(np.isfinite(tcp_points)):
+        raise RuntimeError(f"[{image_name}] Rigid fit produced non-finite TCP centers")
 
     marker_tcp_map = get_marker_tcp_points(marker_map, vision)
     max_shift_mm = max(
@@ -246,6 +347,34 @@ def process_batch_image(image_path, vision, output_dir, output_name=None):
     )
     print(
         f"[{image_name}] Max marker shift from calibration: {max_shift_mm:.1f} mm"
+    )
+    residuals_mm = residuals * 1000.0
+    max_residual_mm = float(np.max(residuals_mm))
+    rms_residual_mm = float(np.sqrt(np.mean(residuals_mm ** 2)))
+    marker_residuals = ", ".join(
+        f"ID{marker_id}: {residuals_mm[index]:.2f} mm"
+        for index, marker_id in enumerate(MARKER_IDS)
+    )
+    print(
+        f"[{image_name}] Rigid-fit marker residuals: {marker_residuals}; "
+        f"max={max_residual_mm:.2f} mm, RMS={rms_residual_mm:.2f} mm"
+    )
+    if max_residual_mm > max_marker_residual_mm:
+        print(
+            f"[{image_name}] WARNING: marker residual exceeds "
+            f"{max_marker_residual_mm:.2f} mm"
+        )
+
+    center_differences_mm = (
+        np.linalg.norm(projective_tcp_points - tcp_points, axis=1) * 1000.0
+    )
+    comparison_rms_mm = float(
+        np.sqrt(np.mean(center_differences_mm ** 2))
+    )
+    print(
+        f"[{image_name}] Rigid fit vs projective centers: "
+        f"max={np.max(center_differences_mm):.2f} mm, "
+        f"RMS={comparison_rms_mm:.2f} mm"
     )
 
     # Cross-check against production vision.get_tcp_centers()
@@ -400,6 +529,12 @@ def main():
     parser.add_argument("--image-dir", default=IMAGE_DIR)
     parser.add_argument("--output-dir", default=TESTS_DIR)
     parser.add_argument(
+        "--max-marker-residual-mm",
+        type=float,
+        default=3.0,
+        help="Warn when a fitted marker residual exceeds this value.",
+    )
+    parser.add_argument(
         "--image",
         action="append",
         dest="images",
@@ -411,12 +546,36 @@ def main():
     args = parser.parse_args()
 
     vision = imrec(args.model, calib_img_path=args.calib)
-    process_batch_image(args.calib, vision, args.output_dir)
+    process_batch_image(
+        args.calib,
+        vision,
+        args.output_dir,
+        max_marker_residual_mm=args.max_marker_residual_mm,
+    )
 
     if os.path.exists(args.latest):
-        process_batch_image(args.latest, vision, args.output_dir)
+        process_batch_image(
+            args.latest,
+            vision,
+            args.output_dir,
+            max_marker_residual_mm=args.max_marker_residual_mm,
+        )
     else:
         print(f"[INFO] Skipping missing latest frame: {args.latest}")
+
+    for image_path in sorted(glob.glob(os.path.join(args.image_dir, "*"))):
+        if not os.path.isfile(image_path):
+            continue
+        process_batch_image(
+            image_path,
+            vision,
+            args.output_dir,
+            output_name=os.path.join(
+                "tests",
+                os.path.splitext(os.path.basename(image_path))[0],
+            ),
+            max_marker_residual_mm=args.max_marker_residual_mm,
+        )
 
     for image_name in args.images or []:
         image_path = os.path.join(args.image_dir, image_name)
@@ -428,6 +587,7 @@ def main():
                 "tests",
                 os.path.splitext(image_name)[0],
             ),
+            max_marker_residual_mm=args.max_marker_residual_mm,
         )
 
 
