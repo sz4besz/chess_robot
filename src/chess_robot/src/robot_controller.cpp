@@ -58,6 +58,20 @@ ChessRobotController::ChessRobotController() :  Node("chess_robot_controller"), 
     urscript_pub_ = this->create_publisher<std_msgs::msg::String>("/urscript_interface/script_command", 10);
 }
 
+std::string ChessRobotController::moveTypeToString(MoveType type)
+{
+    switch (type) {
+        case MoveType::NORMAL: return "normal move";
+        case MoveType::CAPTURE: return "capture";
+        case MoveType::EN_PASSANT_CAPTURE: return "en passant capture";
+        case MoveType::QCASTLE: return "queenside castle";
+        case MoveType::KCASTLE: return "kingside castle";
+        case MoveType::PROMOTION: return "promotion";
+        case MoveType::PROMOTION_CAPTURE: return "promotion capture";
+    }
+    return "unknown move";
+}
+
 
 void ChessRobotController::run_chess_game() 
 {
@@ -191,6 +205,20 @@ void ChessRobotController::run_chess_game()
                 }
             }
 
+            std::string safetyConfirmation;
+            std::cout << "Is the " << moveTypeToString(type) << " from " << fromSquare
+                      << " to " << toSquare << " safe? [Y/N]: " << std::flush;
+            if (!std::getline(std::cin, safetyConfirmation)) {
+                RCLCPP_ERROR(this->get_logger(), "Unable to read move safety confirmation.");
+                this->gs = backupState;
+                return;
+            }
+            if (safetyConfirmation != "y" && safetyConfirmation != "Y") {
+                RCLCPP_WARN(this->get_logger(), "Move cancelled; restoring the saved board state.");
+                this->gs = backupState;
+                continue;
+            }
+
             // Apply the engine move before executing it physically.
             this->gs.move(fromTile, toTile,
                           (type == MoveType::PROMOTION || type == MoveType::PROMOTION_CAPTURE)
@@ -252,7 +280,7 @@ std::vector<geometry_msgs::msg::Point> ChessRobotController::pixelsToTCP(std::st
         size_t comma = token.find(',');
         
         // Directly assign the physical coordinates
-        coords[i].x = std::stod(token.substr(0, comma)) + 0.005;
+        coords[i].x = std::stod(token.substr(0, comma));
         coords[i].y = std::stod(token.substr(comma + 1));
         coords[i].z = GRIP_HEIGHT;
     }
@@ -406,7 +434,7 @@ void ChessRobotController::movel_home_pos(){
 
     std::string script = "def move():\n";
     
-    script += "movel(p[" + x + ", " + y + ", " + z + DOWN_ORIENTATION + ", a = 0.5 v=0.5, r=0)\n"; 
+    script += "movel(p[" + x + ", " + y + ", " + z + DOWN_ORIENTATION + ", a = 0.5, v=0.5, r=0)\n"; 
     script += "end\nmove()\n";
 
     std_msgs::msg::String msg;

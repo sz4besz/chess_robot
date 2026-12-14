@@ -1,86 +1,80 @@
 import os
+
 import torch
 import torch.nn as nn
-import torch.optim as optim
-from torch.utils.data import DataLoader, Subset
-from torchvision import datasets, transforms, models
+from torch.utils.data import DataLoader, random_split
+from torchvision import datasets, models, transforms
 
-# --- CONFIG ---
 BASE_PATH = "/home/mates/onlab/src/chess_robot/scripts/imrec"
 DATASET_DIR = os.path.join(BASE_PATH, "dataset")
 MODEL_SAVE_PATH = os.path.join(BASE_PATH, "chess_brain.pth")
-BATCH_SIZE = 64
-EPOCHS = 50
-LEARNING_RATE = 0.001
+
 
 class ChessResNet(nn.Module):
     def __init__(self, num_classes=13):
-        super(ChessResNet, self).__init__()
-        # Pre-trained ResNet18 for deeper feature extraction
+        super().__init__()
         self.model = models.resnet18(weights=models.ResNet18_Weights.DEFAULT)
         self.model.fc = nn.Linear(self.model.fc.in_features, num_classes)
 
-    def forward(self, x): return self.model(x)
+    def forward(self, x):
+        return self.model(x)
+
 
 def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    
-    train_tf = transforms.Compose([
-        transforms.Resize((64, 64)),
-        transforms.ColorJitter(0.2, 0.2),
-        transforms.ToTensor(),
-        transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
-    ])
+    transform = transforms.Compose(
+        [
+            transforms.Resize((64, 64)),
+            transforms.ColorJitter(0.2, 0.2),
+            transforms.ToTensor(),
+            transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
+        ]
+    )
+    dataset = datasets.ImageFolder(DATASET_DIR, transform=transform)
+    train_size = int(0.8 * len(dataset))
+    train_ds, val_ds = random_split(dataset, [train_size, len(dataset) - train_size])
+    train_loader = DataLoader(train_ds, batch_size=64, shuffle=True, num_workers=4)
+    val_loader = DataLoader(val_ds, batch_size=64, num_workers=4)
+    model = ChessResNet(len(dataset.classes)).to(device)
 
-    base_ds = datasets.ImageFolder(root=DATASET_DIR, transform=train_tf)
-    classes = base_ds.classes
-    num_images = len(base_ds)
-    
-    indices = torch.randperm(num_images).tolist()
-    split = int(0.8 * num_images)
-    train_loader = DataLoader(Subset(base_ds, indices[:split]), batch_size=BATCH_SIZE, shuffle=True, num_workers=4)
-    val_loader = DataLoader(Subset(base_ds, indices[split:]), batch_size=BATCH_SIZE, shuffle=False, num_workers=4)
-
-    model = ChessResNet(num_classes=len(classes)).to(device)
-    
-    # Weighting: Prioritize 'empty' class accuracy
-    weights = torch.ones(len(classes)).to(device)
-    if 'empty' in classes: weights[classes.index('empty')] = 2.0 
-    
+    weights = torch.ones(len(dataset.classes), device=device)
+    if "empty" in dataset.classes:
+        weights[dataset.classes.index("empty")] = 2.0
     criterion = nn.CrossEntropyLoss(weight=weights, label_smoothing=0.1)
-    optimizer = optim.Adam(model.parameters(), lr=LEARNING_RATE, weight_decay=1e-4)
-    scheduler = optim.lr_scheduler.StepLR(optimizer, step_size=15, gamma=0.1)
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=15, gamma=0.1)
+    best_loss, patience, no_improve = float("inf"), 7, 0
 
-    # Early Stopping params
-    best_loss = float('inf')
-    patience, trigger = 7, 0
-
-    print(f"[START] Training ResNet18 on {device}...")
-    for epoch in range(EPOCHS):
+    for epoch in range(50):
         model.train()
-        for imgs, lbls in train_loader:
-            imgs, lbls = imgs.to(device), lbls.to(device)
-            loss = criterion(model(imgs), lbls)
-            optimizer.zero_grad(); loss.backward(); optimizer.step()
+        for imgs, labels in train_loader:
+            imgs, labels = imgs.to(device), labels.to(device)
+            optimizer.zero_grad()
+            loss = criterion(model(imgs), labels)
+            loss.backward()
+            optimizer.step()
 
         model.eval()
-        v_loss = 0.0
         with torch.no_grad():
-            for imgs, lbls in val_loader:
-                imgs, lbls = imgs.to(device), lbls.to(device)
-                v_loss += criterion(model(imgs), lbls).item()
-        
-        avg_v_loss = v_loss / len(val_loader)
+            val_loss = sum(
+                criterion(model(imgs.to(device)), labels.to(device)).item()
+                for imgs, labels in val_loader
+            ) / len(val_loader)
         scheduler.step()
-        print(f"Epoch {epoch+1} Val Loss: {avg_v_loss:.4f}")
+        print(f"Epoch {epoch + 1} | Val Loss: {val_loss:.4f}")
 
-        if avg_v_loss < best_loss:
-            best_loss = avg_v_loss
-            trigger = 0
-            torch.save({'model_state': model.state_dict(), 'classes': classes}, MODEL_SAVE_PATH)
+        if val_loss < best_loss:
+            best_loss, no_improve = val_loss, 0
+            torch.save(
+                {"model_state": model.state_dict(), "classes": dataset.classes},
+                MODEL_SAVE_PATH,
+            )
         else:
-            trigger += 1
-            if trigger >= patience: 
-                print("Early Stopping triggered."); break
+            no_improve += 1
+            if no_improve >= patience:
+                print("Early stopping.")
+                break
 
-if __name__ == "__main__": main()
+
+if __name__ == "__main__":
+    main()

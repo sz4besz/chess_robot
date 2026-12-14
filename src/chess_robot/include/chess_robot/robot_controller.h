@@ -14,6 +14,8 @@
 class ChessRobotController : public rclcpp::Node {
 private:
 
+    static std::string moveTypeToString(MoveType type);
+
     rclcpp::Publisher<std_msgs::msg::String>::SharedPtr urscript_pub_;
 
     EngineClient engine;
