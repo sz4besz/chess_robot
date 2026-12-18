@@ -42,7 +42,7 @@ class Communication(Node):
         self.client = ModbusTcpClient(
             ip,
             port=port,
-            timeout=1)
+            timeout=3)
         try:
             connected = self.client.connect()
         except Exception as exc:

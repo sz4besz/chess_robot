@@ -18,9 +18,10 @@ endif()
 # Find dependencies
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
-find_package(std_msgs REQUIRED)
+find_package(rclcpp_action REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(std_srvs REQUIRED)
+find_package(ur_msgs REQUIRED)
 
 # Build the library and executables
 add_library(chess_robot_core src/robot_controller.cpp)
@@ -30,16 +31,18 @@ add_library(engine_client src/engine_client.cpp)
 
 ament_target_dependencies(chess_robot_core 
   rclcpp
-  std_msgs
+  rclcpp_action
   geometry_msgs
   std_srvs
+  ur_msgs
 )
 
 ament_target_dependencies(robot_controller
   rclcpp
+  rclcpp_action
   geometry_msgs
-  std_msgs
   std_srvs
+  ur_msgs
 )
 
 target_link_libraries(robot_controller chess_robot_core)

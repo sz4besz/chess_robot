@@ -5,8 +5,8 @@
 #include <cctype>
 #include <geometry_msgs/msg/detail/point__struct.hpp>
 #include <iostream>
-
-
+#include <chrono>
+#include <future>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -15,23 +15,20 @@
 #include "chess_robot/robot_controller.h"
 #include <geometry_msgs/msg/point.hpp>
 #include <vector>
-#include <std_msgs/msg/string.hpp>
 #include <std_srvs/srv/trigger.hpp>
 
 
 const char DOWN_ORIENTATION[] = ", 2.20736, -2.19195, 0.01793]";
 const char CAMERA_ORIENTATION[] = ", -1.14477, 1.17878, -1.15330]";
-const int WAIT_SECONDS = 2;
-const int MOVE_WAIT_SECONDS = 2;
-const int OPEN = 40;
+const int OPEN = 15;
 const int CLOSE = 0;
 const int FORCE = 20;
 
 const geometry_msgs::msg::Point ChessRobotController::HOME_POS = [](){
     geometry_msgs::msg::Point p;
-p.x = -0.12244;
-p.y = -0.40907;
-p.z = -0.13672;
+    p.x = -0.12244;
+    p.y = -0.40907;
+    p.z = -0.08672;
     return p;
 }();
 
@@ -39,7 +36,7 @@ const geometry_msgs::msg::Point ChessRobotController::CAMERA_POS = [](){
     geometry_msgs::msg::Point p;
     p.x = 0.21175;
     p.y = -0.38673;
-    p.z = 0.18453;
+    p.z = 0.25453;
     return p;
 }();
 
@@ -55,7 +52,8 @@ ChessRobotController::ChessRobotController() :  Node("chess_robot_controller"), 
     board_vision_client_ = this->create_client<std_srvs::srv::Trigger>("get_chess_fen");
     tile_vision_client_  = this->create_client<std_srvs::srv::Trigger>("get_tile");
 
-    urscript_pub_ = this->create_publisher<std_msgs::msg::String>("/urscript_interface/script_command", 10);
+    script_action_client_ = rclcpp_action::create_client<SendScript>(
+        this, "/urscript_interface/execute_script");
 }
 
 std::string ChessRobotController::moveTypeToString(MoveType type)
@@ -72,8 +70,51 @@ std::string ChessRobotController::moveTypeToString(MoveType type)
     return "unknown move";
 }
 
+bool ChessRobotController::executeScript(const std::string& script)
+{
+    if (!script_action_client_->wait_for_action_server(std::chrono::seconds(5))) {
+        RCLCPP_ERROR(this->get_logger(), "URScript execution action is unavailable.");
+        return false;
+    }
 
-void ChessRobotController::run_chess_game() 
+    SendScript::Goal goal;
+    goal.program = script;
+    goal.script_name = "chess_robot_motion";
+    goal.start_timeout.sec = 5;
+    goal.fail_on_warnings = true;
+
+    auto goal_handle_future = script_action_client_->async_send_goal(goal);
+    if (goal_handle_future.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
+        RCLCPP_ERROR(this->get_logger(), "Timed out waiting for URScript goal acceptance.");
+        return false;
+    }
+
+    auto goal_handle = goal_handle_future.get();
+    if (!goal_handle) {
+        RCLCPP_ERROR(this->get_logger(), "URScript execution goal was rejected.");
+        return false;
+    }
+
+    auto result_future = script_action_client_->async_get_result(goal_handle);
+    if (result_future.wait_for(std::chrono::seconds(120)) != std::future_status::ready) {
+        RCLCPP_ERROR(this->get_logger(), "Timed out waiting for URScript completion; cancelling the script.");
+        script_action_client_->async_cancel_goal(goal_handle);
+        return false;
+    }
+
+    const auto result = result_future.get();
+    if (result.code != rclcpp_action::ResultCode::SUCCEEDED ||
+        !result.result || !result.result->success) {
+        const std::string message = result.result ? result.result->message : "No result was returned.";
+        RCLCPP_ERROR(this->get_logger(), "URScript execution failed: %s", message.c_str());
+        return false;
+    }
+
+    return true;
+}
+
+
+void ChessRobotController::run_chess_game(bool startAtCamera)
 {
     std::cout << "Set ELO of robot: ";
     int elo = 1200;
@@ -83,20 +124,26 @@ void ChessRobotController::run_chess_game()
         RCLCPP_ERROR(this->get_logger(), "Could not configure Stockfish.");
         return;
     }
-    RCLCPP_INFO(this->get_logger(), "Chess game started (ELO %d).", elo);
+    RCLCPP_INFO(this->get_logger(), "Chess game started (ELO %d, start at camera: %s).",
+                elo, startAtCamera ? "yes" : "no");
+    RCLCPP_INFO(this->get_logger(), "Starting game FEN: %s", this->gs.buildFEN().c_str());
 
     bool checkmate = false;
     bool waitingForTrigger = true;
+    bool robotAtCamera = startAtCamera;
     GameState backupState = this->gs;
 
     while(rclcpp::ok()) {
         
         std::string line;
         if (waitingForTrigger) {
+            RCLCPP_INFO(this->get_logger(), "Waiting for the operator to start the next game cycle.");
             std::cout << "Press Enter to start the next cycle (or q to quit): " << std::flush;
-            if (!std::getline(std::cin, line) || line == "q" || line == "Q") break;
+            if (!std::getline(std::cin, line) || line == "q" || line == "Q") {
+                RCLCPP_INFO(this->get_logger(), "Game stopped by operator.");
+                break;
+            }
             line = "TRIGGER";
-            RCLCPP_INFO(this->get_logger(), "Waiting for operator to start the next cycle.");
         } else {
             line = engine.readLine();
             if (line.empty()) {
@@ -113,18 +160,49 @@ void ChessRobotController::run_chess_game()
             checkmate = false;
             backupState = this->gs;
 
-            // Step 2: request new board state
-            RCLCPP_INFO(this->get_logger(), "Moving to camera position and capturing the board.");
-            std::string newBoard = take_picture();
-            RCLCPP_INFO(this->get_logger(), "FEN: %s", newBoard.c_str());
+            RCLCPP_INFO(this->get_logger(), "Starting board scan cycle.");
+            if (!robotAtCamera) {
+                RCLCPP_INFO(this->get_logger(), "Moving to camera position for board scan.");
+                if (!movej_camera_pos()) {
+                    RCLCPP_ERROR(this->get_logger(), "Could not move to camera position.");
+                    return;
+                }
+            }
+            robotAtCamera = true;
+            RCLCPP_INFO(this->get_logger(), "Capturing the current board.");
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            std::string newBoard = request("board");
+            RCLCPP_INFO(this->get_logger(), "Returning home after board scan.");
+            if (!movej_home_pos()) {
+                RCLCPP_ERROR(this->get_logger(), "Could not move home after capturing the board.");
+                return;
+            }
+            robotAtCamera = false;
+            if (newBoard.empty()) {
+                RCLCPP_ERROR(this->get_logger(), "Could not capture the board; stopping the game.");
+                return;
+            }
+            RCLCPP_INFO(this->get_logger(), "Detected board placement FEN: %s", newBoard.c_str());
 
             // Step 3: detect move, make fen updates
             if (newBoard != this->gs.getBoard()) {
+                RCLCPP_INFO(this->get_logger(), "Board changed from %s to %s.",
+                            this->gs.getBoard().c_str(), newBoard.c_str());
+                if (!this->gs.isMoveValid(newBoard)) {
+                    RCLCPP_ERROR(this->get_logger(),
+                                 "Detected board change is not a single valid move; ending the match.");
+                    return;
+                }
                 this->gs.detectMove(newBoard);
+                RCLCPP_INFO(this->get_logger(), "Updated game FEN after detected move: %s",
+                            this->gs.buildFEN().c_str());
+            } else {
+                RCLCPP_INFO(this->get_logger(), "No board change detected.");
             }
             std::string newFen = this->gs.buildFEN();
 
             // Step 4: ask engine for best move
+            RCLCPP_INFO(this->get_logger(), "Sending position to Stockfish: %s", newFen.c_str());
             engine.sendCommand("position fen " + newFen); 
             engine.sendCommand("go depth 15"); 
             RCLCPP_INFO(this->get_logger(), "Waiting for Stockfish to calculate a move.");
@@ -204,51 +282,48 @@ void ChessRobotController::run_chess_game()
                     default: promotionPiece = 'q'; break;
                 }
             }
-
-            std::string safetyConfirmation;
-            std::cout << "Is the " << moveTypeToString(type) << " from " << fromSquare
-                      << " to " << toSquare << " safe? [Y/N]: " << std::flush;
-            if (!std::getline(std::cin, safetyConfirmation)) {
-                RCLCPP_ERROR(this->get_logger(), "Unable to read move safety confirmation.");
-                this->gs = backupState;
-                return;
-            }
-            if (safetyConfirmation != "y" && safetyConfirmation != "Y") {
-                RCLCPP_WARN(this->get_logger(), "Move cancelled; restoring the saved board state.");
-                this->gs = backupState;
-                continue;
-            }
+            RCLCPP_INFO(this->get_logger(), "Stockfish move: %s to %s (%s).",
+                        fromSquare.c_str(), toSquare.c_str(), moveTypeToString(type).c_str());
 
             // Apply the engine move before executing it physically.
             this->gs.move(fromTile, toTile,
                           (type == MoveType::PROMOTION || type == MoveType::PROMOTION_CAPTURE)
                               ? promotionPiece : ' ');
+            RCLCPP_INFO(this->get_logger(), "Game FEN after engine move: %s",
+                        this->gs.buildFEN().c_str());
 
             // Step 7: make the physical move
-            executeMove(fromTile, toTile, type);
-            RCLCPP_INFO(this->get_logger(), "Executing move %s to %s.",
+            RCLCPP_INFO(this->get_logger(), "Executing engine move %s to %s.",
                         fromSquare.c_str(), toSquare.c_str());
-
-            std::string confirmation;
-            std::cout << "Move accepted? [Y/N]: " << std::flush;
-            if (!std::getline(std::cin, confirmation)) {
-                RCLCPP_ERROR(this->get_logger(), "Unable to read move acceptance.");
+            if (!executeMove(fromTile, toTile, type)) {
                 this->gs = backupState;
+                RCLCPP_ERROR(this->get_logger(),
+                             "Move execution failed. Inspect the physical board before continuing.");
                 return;
             }
-            if (confirmation != "y" && confirmation != "Y") {
-                RCLCPP_WARN(this->get_logger(), "Move rejected; restoring the saved board state.");
-                this->gs = backupState;
+            RCLCPP_INFO(this->get_logger(), "Engine move physically completed.");
+
+            if (bestmove.size() > 4) {
+                RCLCPP_WARN(this->get_logger(),
+                            "Promotion to %c detected. Please set up the promoted piece on the board.",
+                            promotionPiece);
             }
+
+            if (!movej_camera_pos()) {
+                RCLCPP_ERROR(this->get_logger(),
+                             "Move completed, but could not move to camera position.");
+                return;
+            }
+            robotAtCamera = true;
+            RCLCPP_INFO(this->get_logger(), "Round complete; robot is at camera position.");
 
             if (this->gs.fen.halfMove >= 150) {
                 RCLCPP_INFO(this->get_logger(), "Draw by the 75-move rule.");
                 break;
             }
-            
+        }
     }
-           
-    }
+    RCLCPP_INFO(this->get_logger(), "Chess game ended.");
 }
 
 std::string ChessRobotController::request(std::string type) {
@@ -288,6 +363,64 @@ std::vector<geometry_msgs::msg::Point> ChessRobotController::pixelsToTCP(std::st
     return coords;
 }
 
+bool ChessRobotController::loadBoardCoordinates() {
+    this->board_coordinates_.clear();
+    const std::string centers = request("centers");
+    if (centers.empty()) {
+        RCLCPP_ERROR(this->get_logger(), "Failed to retrieve tile centers from the latest image.");
+        return false;
+    }
+
+    this->board_coordinates_ = pixelsToTCP(centers);
+    return true;
+}
+
+bool ChessRobotController::getBoardTilePosition(
+    const std::string& tileName, geometry_msgs::msg::Point& point) {
+    if (tileName.length() != 2 ||
+        tileName[0] < 'a' || tileName[0] > 'h' ||
+        tileName[1] < '1' || tileName[1] > '8') {
+        RCLCPP_ERROR(this->get_logger(), "Invalid tile '%s'. Use algebraic notation (a1-h8).",
+                     tileName.c_str());
+        return false;
+    }
+
+    const Tile tile = this->gs.AlgebraicToTile(tileName);
+    point = this->board_coordinates_[static_cast<int>(tile)];
+    return true;
+}
+
+bool ChessRobotController::moveToTileFromPrompt() {
+    std::string tileName;
+    std::cout << "Enter destination tile (a1-h8): " << std::flush;
+    if (!(std::cin >> tileName)) {
+        std::cin.clear();
+        std::cin.ignore(10000, '\n');
+        RCLCPP_WARN(this->get_logger(), "Could not read the destination tile.");
+        return false;
+    }
+
+    if (!loadBoardCoordinates()) return false;
+
+    geometry_msgs::msg::Point point;
+    if (!getBoardTilePosition(tileName, point)) return false;
+
+    RCLCPP_INFO(this->get_logger(), "Moving above tile %s.", tileName.c_str());
+    if (!movel(point, GRIP_HEIGHT, DOWN_ORIENTATION)) {
+        RCLCPP_ERROR(this->get_logger(), "Could not move above tile %s.", tileName.c_str());
+        return false;
+    }
+    return true;
+}
+
+void ChessRobotController::requestBoardAndRefreshTiles() {
+    const std::string board = request("board");
+    if (board.empty()) return;
+
+    RCLCPP_INFO(this->get_logger(), "FEN: %s", board.c_str());
+    loadBoardCoordinates();
+}
+
 geometry_msgs::msg::Point ChessRobotController::getReservePos(bool usePromotionSpot) {
     const std::string topSquare = usePromotionSpot ? "c8" : "b8";
     const std::string belowSquare = usePromotionSpot ? "c7" : "b7";
@@ -307,7 +440,7 @@ geometry_msgs::msg::Point ChessRobotController::getReservePos(bool usePromotionS
     return reserve;
 }
 
-void ChessRobotController::executeMove(Tile fromTile, Tile toTile, MoveType type){
+bool ChessRobotController::executeMove(Tile fromTile, Tile toTile, MoveType type){
 
     int from_idx = static_cast<int>(fromTile);
     int to_idx = static_cast<int>(toTile);
@@ -318,239 +451,215 @@ void ChessRobotController::executeMove(Tile fromTile, Tile toTile, MoveType type
     switch(type){
         case MoveType::NORMAL: {
             // Pick up and place
-            move_piece(from_pt, to_pt);
+            if (!move_piece(from_pt, to_pt)) return false;
             break;
         }
         case MoveType::CAPTURE: {
             // Remove piece then place
-            move_piece(to_pt, getReservePos());
-            move_piece(from_pt, to_pt);
+            if (!move_piece(to_pt, getReservePos()) || !move_piece(from_pt, to_pt)) return false;
             break;
         }
         case MoveType::QCASTLE: {
             // Move king then rook from A8 (0) to D8 (3)
-            move_piece(from_pt, to_pt);
-            move_piece(board_coordinates_[0], board_coordinates_[3]);
+            if (!move_piece(from_pt, to_pt) ||
+                !move_piece(board_coordinates_[0], board_coordinates_[3])) return false;
             break;
         }
         case MoveType::KCASTLE: {
             // Move king then rook from H8 (7) to F8 (5)
-            move_piece(from_pt, to_pt);
-            move_piece(board_coordinates_[7], board_coordinates_[5]);
+            if (!move_piece(from_pt, to_pt) ||
+                !move_piece(board_coordinates_[7], board_coordinates_[5])) return false;
             break;
         }
         case MoveType::PROMOTION: {
-            move_piece(getReservePos(true), to_pt);
-            move_piece(from_pt, getReservePos(true));
+            if (!move_piece(getReservePos(true), to_pt) ||
+                !move_piece(from_pt, getReservePos(true))) return false;
             break;
         }
         case MoveType::PROMOTION_CAPTURE: {
-            move_piece(to_pt, getReservePos());
-            move_piece(getReservePos(true), to_pt);
-            move_piece(from_pt, getReservePos(true));
+            if (!move_piece(to_pt, getReservePos()) ||
+                !move_piece(getReservePos(true), to_pt) ||
+                !move_piece(from_pt, getReservePos(true))) return false;
             break;
         }
         case MoveType::EN_PASSANT_CAPTURE: {
             // Move pawn then remove behind
-            move_piece(from_pt, to_pt);
-            move_piece(board_coordinates_[static_cast<int>(toTile)-8], getReservePos());
+            if (!move_piece(from_pt, to_pt) ||
+                !move_piece(board_coordinates_[static_cast<int>(toTile)-8], getReservePos())) return false;
             break;
         }
+        default:
+            RCLCPP_ERROR(this->get_logger(), "Unknown move type; refusing to execute.");
+            return false;
     }
 
-    movel(HOME_POS, HOME_POS.z, DOWN_ORIENTATION);
+    return true;
 }
 
 void ChessRobotController::executeUserMove() {
     std::string from_str, to_str;
 
     std::cout << "Enter source (a1-h8 or 'res'): ";
-    std::cin >> from_str;
+    if (!(std::cin >> from_str)) {
+        std::cin.clear();
+        std::cin.ignore(10000, '\n');
+        RCLCPP_WARN(this->get_logger(), "Could not read the source tile.");
+        return;
+    }
     std::cout << "Enter target (a1-h8 or 'res'): ";
-    std::cin >> to_str;
-
-    auto isValidInput = [](const std::string& value) {
-        if (value == "res") return true;
-        return value.length() == 2 &&
-               (value[0] >= 'a' && value[0] <= 'h') &&
-               (value[1] >= '1' && value[1] <= '8');
-    };
-
-    if (!isValidInput(from_str) || !isValidInput(to_str)) {
-        RCLCPP_ERROR(this->get_logger(), "Invalid input. Use algebraic notation (a1-h8) or 'res'.");
+    if (!(std::cin >> to_str)) {
+        std::cin.clear();
+        std::cin.ignore(10000, '\n');
+        RCLCPP_WARN(this->get_logger(), "Could not read the target tile.");
         return;
     }
 
-    std::string centers = request("centers");
-    if (centers.empty()) {
-        RCLCPP_ERROR(this->get_logger(), "Failed to retrieve tile centers from the latest image.");
-        return;
-    }
-    this->board_coordinates_ = pixelsToTCP(centers);
+    if (!loadBoardCoordinates()) return;
 
-    auto resolvePoint = [&](const std::string& value) -> geometry_msgs::msg::Point {
-        if (value == "res") return getReservePos();
-        Tile tile = this->gs.AlgebraicToTile(value);
-        return this->board_coordinates_[static_cast<int>(tile)];
+    auto resolvePoint = [&](const std::string& value, geometry_msgs::msg::Point& point) {
+        if (value == "res") {
+            point = getReservePos();
+            return true;
+        }
+        return getBoardTilePosition(value, point);
     };
 
-    geometry_msgs::msg::Point from_pt = resolvePoint(from_str);
-    geometry_msgs::msg::Point to_pt = resolvePoint(to_str);
+    geometry_msgs::msg::Point from_pt;
+    geometry_msgs::msg::Point to_pt;
+    if (!resolvePoint(from_str, from_pt) || !resolvePoint(to_str, to_pt)) return;
 
     RCLCPP_INFO(this->get_logger(), "Moving piece from %s to %s...", from_str.c_str(), to_str.c_str());
-    move_piece(from_pt, to_pt);
-    movel_home_pos();
+    if (!move_piece(from_pt, to_pt) || !movel_home_pos()) {
+        RCLCPP_ERROR(this->get_logger(), "User move execution failed.");
+        return;
+    }
 }
 
-void ChessRobotController::set_gripper(int width, int force){
+bool ChessRobotController::set_gripper(int width, int force){
     std::string cmd = "python3 /home/mates/onlab/src/chess_robot/scripts/robot_script/gripper.py " 
                       "--width " + std::to_string(width*10) + " --force " + std::to_string(force*10);
-    std::system(cmd.c_str());
-
+    const int status = std::system(cmd.c_str());
+    if (status != 0) {
+        RCLCPP_ERROR(this->get_logger(),
+                     "Gripper command failed (system status %d; target width %d mm, force %d N).",
+                     status, width, force);
+        return false;
+    }
+    return true;
 }
 
-void ChessRobotController::movel(geometry_msgs::msg::Point pt, float height, std::string orientation) {
+bool ChessRobotController::movel(geometry_msgs::msg::Point pt, float height, std::string orientation) {
 
     std::string x = std::to_string(pt.x);
     std::string y = std::to_string(pt.y);
     std::string z = std::to_string(height);
 
-    std::string script = "def move():\n";
-    
-    script += "movel(p[" + x + ", " + y + ", " + z + orientation + ", a = 0.5, v=0.2, r=0)\n"; 
-    script += "end\nmove()\n";
+    std::string script = "movel(p[" + x + ", " + y + ", " + z + orientation + ", a=0.5, v=0.2, r=0)\n";
 
-    std_msgs::msg::String msg;
-    msg.data = script;
-    urscript_pub_->publish(msg);
-
+    return executeScript(script);
 }
 
-void ChessRobotController::movel_home_pos(){
+bool ChessRobotController::movel_home_pos(){
     
     std::string x = std::to_string(HOME_POS.x);
     std::string y = std::to_string(HOME_POS.y);
     std::string z = std::to_string(HOME_POS.z);
 
-    std::string script = "def move():\n";
-    
-    script += "movel(p[" + x + ", " + y + ", " + z + DOWN_ORIENTATION + ", a = 0.5, v=0.5, r=0)\n"; 
-    script += "end\nmove()\n";
+    std::string script = "movel(p[" + x + ", " + y + ", " + z + DOWN_ORIENTATION + ", a=0.5, v=0.5, r=0)\n";
 
-    std_msgs::msg::String msg;
-    msg.data = script;
-    urscript_pub_->publish(msg);
-
+    return executeScript(script);
 }
 
-void ChessRobotController::move_piece(geometry_msgs::msg::Point from_pt, geometry_msgs::msg::Point to_pt){
+bool ChessRobotController::move_piece(geometry_msgs::msg::Point from_pt, geometry_msgs::msg::Point to_pt){
 
     // Hover above pickup
-    movel(from_pt, HOME_POS.z, DOWN_ORIENTATION);
-    std::this_thread::sleep_for(std::chrono::seconds(WAIT_SECONDS));
+    if (!movel(from_pt, HOME_POS.z, DOWN_ORIENTATION)) return false;
     
-    // OPEN GRIPPER (30mm, 20N)
-    set_gripper(OPEN, FORCE);
-    std::this_thread::sleep_for(std::chrono::seconds(WAIT_SECONDS));
+    // Open to the configured width.
+    if (!set_gripper(OPEN, FORCE)) return false;
 
     // Descend to piece
-    movel(from_pt, GRIP_HEIGHT, DOWN_ORIENTATION);
-    std::this_thread::sleep_for(std::chrono::seconds(WAIT_SECONDS));
+    if (!movel(from_pt, GRIP_HEIGHT, DOWN_ORIENTATION)) return false;
     
-    // CLOSE GRIPPER (10mm, 20N)
-    set_gripper(CLOSE, FORCE);
-    std::this_thread::sleep_for(std::chrono::seconds(WAIT_SECONDS));
+    // Close to the configured width, or stop at a detected piece.
+    if (!set_gripper(CLOSE, FORCE)) return false;
 
     // Ascend with piece
-    movel(from_pt, HOME_POS.z, DOWN_ORIENTATION);
-    std::this_thread::sleep_for(std::chrono::seconds(WAIT_SECONDS));
+    if (!movel(from_pt, HOME_POS.z, DOWN_ORIENTATION)) return false;
 
     // Hover above target
-    movel(to_pt, HOME_POS.z, DOWN_ORIENTATION);
-    std::this_thread::sleep_for(std::chrono::seconds(WAIT_SECONDS));
+    if (!movel(to_pt, HOME_POS.z, DOWN_ORIENTATION)) return false;
 
     // Descend to drop
-    movel(to_pt, RELEASE_HEIGHT, DOWN_ORIENTATION);
-    std::this_thread::sleep_for(std::chrono::seconds(WAIT_SECONDS));
+    if (!movel(to_pt, RELEASE_HEIGHT, DOWN_ORIENTATION)) return false;
 
     // OPEN GRIPPER to drop piece
-    set_gripper(OPEN, FORCE);
-    std::this_thread::sleep_for(std::chrono::seconds(WAIT_SECONDS));
+    if (!set_gripper(OPEN, FORCE)) return false;
 
     // Ascend from target
-    movel(to_pt, HOME_POS.z, DOWN_ORIENTATION);
-    std::this_thread::sleep_for(std::chrono::seconds(WAIT_SECONDS));
+    return movel(to_pt, HOME_POS.z, DOWN_ORIENTATION);
 }
 
-void ChessRobotController::movej(geometry_msgs::msg::Point pt, float height, std::string orientation) {
+bool ChessRobotController::movej(geometry_msgs::msg::Point pt, float height, std::string orientation) {
 
     std::string x = std::to_string(pt.x);
     std::string y = std::to_string(pt.y);
     std::string z = std::to_string(height);
 
-    std::string script = "def move():\n";
-    script += "  movej(p[" + x + ", " + y + ", " + z + orientation + ", a=0.5, v=0.5, r=0)\n"; 
-    script += "end\nmove()\n";
+    std::string script = "movej(p[" + x + ", " + y + ", " + z + orientation + ", a=0.5, v=0.5, r=0)\n";
 
-    std_msgs::msg::String msg;
-    msg.data = script;
-    urscript_pub_->publish(msg);
+    return executeScript(script);
 }
                                                                                
-void ChessRobotController::movej_camera_pos() {
+bool ChessRobotController::movej_camera_pos() {
 
     // Return home
-    movel(HOME_POS, HOME_POS.z, DOWN_ORIENTATION);
-    std::this_thread::sleep_for(std::chrono::seconds(WAIT_SECONDS));
+    if (!movel(HOME_POS, HOME_POS.z, DOWN_ORIENTATION)) return false;
 
     // Move back camera
-    movej(CAMERA_POS, CAMERA_POS.z, CAMERA_ORIENTATION);
-
-
+    return movej(CAMERA_POS, CAMERA_POS.z, CAMERA_ORIENTATION);
 
 }
 
-void ChessRobotController::movej_home_pos() {
-    movej(HOME_POS, HOME_POS.z, DOWN_ORIENTATION);
+bool ChessRobotController::movej_home_pos() {
+    return movej(HOME_POS, HOME_POS.z, DOWN_ORIENTATION);
 }
 
 std::string ChessRobotController::take_picture(){
 
-    movej_camera_pos();
-    std::this_thread::sleep_for(std::chrono::seconds(5));
+    if (!movej_camera_pos()) return "";
 
+    std::this_thread::sleep_for(std::chrono::seconds(1));
     std::string board = request("board");
-    std::this_thread::sleep_for(std::chrono::seconds(WAIT_SECONDS));
 
-    movej_home_pos();
-    std::this_thread::sleep_for(std::chrono::seconds(MOVE_WAIT_SECONDS));
+    if (!movej_home_pos()) return "";
 
     return board;
 
 }
 
 
+
+
 void ChessRobotController::runDebug(){
 
     RCLCPP_INFO(this->get_logger(), "Starting debug movement test...");
-    std::this_thread::sleep_for(std::chrono::seconds(2));
 
-    geometry_msgs::msg::Point from;
-    from.x = -0.07065;
-    from.y = -0.30793;
+    enum class DebugRobotPosition {
+        Unknown,
+        AwayFromCamera,
+        AtCamera
+    };
+    DebugRobotPosition robot_position = DebugRobotPosition::Unknown;
 
-    geometry_msgs::msg::Point to;
-    to.x = 0.05844;
-    to.y = -0.30794;
-    
     int choice = -1;
     while (rclcpp::ok() && choice != 0) {
         std::cout << "\nSelect an action:\n"
                   << "1. Move to camera position (movej)\n"
                   << "2. Move to home position (movej)\n"
                   << "3. Move to home position (movel)\n"
-                  << "4. Execute normal move\n"
-                  << "5. Request board\n"
+                  << "4. Move to tile\n"
+                  << "5. Take picture / request board\n"
                   << "6. Open gripper\n"
                   << "7. Close gripper\n"
                   << "8. Test move\n"
@@ -568,21 +677,46 @@ void ChessRobotController::runDebug(){
             continue;
         }
 
+        if (robot_position != DebugRobotPosition::AwayFromCamera &&
+            choice != 0 && choice != 2 && choice != 5 &&
+            !(robot_position == DebugRobotPosition::AtCamera && choice == 12)) {
+            if (robot_position == DebugRobotPosition::AtCamera) {
+                RCLCPP_WARN(this->get_logger(),
+                            "At camera position; only request board, start chess game, return home with movej, or exit is allowed.");
+            } else {
+                RCLCPP_WARN(this->get_logger(),
+                            "Robot position is unknown; return home with movej before using other commands.");
+            }
+            continue;
+        }
+
         switch (choice) {
             case 1:
-                movej_camera_pos();
+                robot_position = DebugRobotPosition::Unknown;
+                if (movej_camera_pos()) {
+                    robot_position = DebugRobotPosition::AtCamera;
+                }
                 break;
             case 2:
-                movej_home_pos();
+                robot_position = DebugRobotPosition::Unknown;
+                if (movej_home_pos()) {
+                    robot_position = DebugRobotPosition::AwayFromCamera;
+                }
                 break;
             case 3:
-                movel_home_pos();
+                robot_position = DebugRobotPosition::Unknown;
+                if (movel_home_pos()) {
+                    robot_position = DebugRobotPosition::AwayFromCamera;
+                }
                 break;
             case 4:
-                move_piece(from, to);
+                robot_position = DebugRobotPosition::Unknown;
+                if (moveToTileFromPrompt()) {
+                    robot_position = DebugRobotPosition::AwayFromCamera;
+                }
                 break;
-            case 5:      
-                RCLCPP_INFO(this->get_logger(), "FEN: %s", request("board").c_str());
+            case 5:
+                requestBoardAndRefreshTiles();
                 break;
             case 6:
                 set_gripper(OPEN,FORCE);
@@ -592,13 +726,11 @@ void ChessRobotController::runDebug(){
                 break;
             case 8:
             {
-                auto centers = request("centers");
-                if (centers.empty()){
-                    RCLCPP_ERROR(this->get_logger(), "Vision frame dropped. Aborting move execution.");
-                    break;
-                } 
-                this->board_coordinates_ = pixelsToTCP(centers);
-                move_piece(board_coordinates_[0], board_coordinates_[63]);
+                if (!loadBoardCoordinates()) break;
+                robot_position = DebugRobotPosition::Unknown;
+                if (move_piece(board_coordinates_[0], board_coordinates_[63])) {
+                    robot_position = DebugRobotPosition::AwayFromCamera;
+                }
                 break;
             }
             case 9:
@@ -637,9 +769,13 @@ void ChessRobotController::runDebug(){
                 this->gs.reset();
                 RCLCPP_INFO(this->get_logger(), "Game state reset to the default position.");
                 break;
-            case 12:
-                run_chess_game();
+            case 12: {
+                const bool startAtCamera =
+                    robot_position == DebugRobotPosition::AtCamera;
+                robot_position = DebugRobotPosition::Unknown;
+                run_chess_game(startAtCamera);
                 break;
+            }
 
             case 0:
                 RCLCPP_INFO(this->get_logger(), "Debug movement test stopped.");

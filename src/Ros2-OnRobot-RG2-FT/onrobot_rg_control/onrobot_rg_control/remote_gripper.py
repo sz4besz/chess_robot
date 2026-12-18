@@ -40,7 +40,7 @@ class RemoteGripper(Node):
             10,
         )
 
-    def wait_for_connection(self, timeout: float = 5.0) -> bool:
+    def wait_for_connection(self, timeout: float = 3.0) -> bool:
         """Wait until the TCP control node subscribes to commands."""
         deadline = time.monotonic() + timeout
         while self._publisher.get_subscription_count() == 0:
@@ -68,7 +68,7 @@ class RemoteGripper(Node):
         command.r_ctr = 0
         self._publisher.publish(command)
 
-    def get_status(self, timeout: float = 1.0) -> Optional[OnRobotRGInput]:
+    def get_status(self, timeout: float = 3.0) -> Optional[OnRobotRGInput]:
         """Return the latest status, waiting up to ``timeout`` seconds."""
         deadline = time.monotonic() + timeout
         while self._status is None:
@@ -78,7 +78,7 @@ class RemoteGripper(Node):
             rclpy.spin_once(self, timeout_sec=min(remaining, 0.1))
         return self._status
 
-    def wait_until_idle(self, timeout: float = 10.0) -> Optional[OnRobotRGInput]:
+    def wait_until_idle(self, timeout: float = 3.0) -> Optional[OnRobotRGInput]:
         """Wait for the gripper to accept a new motion command."""
         deadline = time.monotonic() + timeout
         while True:
@@ -92,10 +92,11 @@ class RemoteGripper(Node):
     def wait_for_width(
         self,
         width: int,
-        timeout: float = 15.0,
+        timeout: float = 3.0,
         tolerance: int = 10,
+        accept_detected_grip: bool = False,
     ) -> Optional[OnRobotRGInput]:
-        """Wait for an idle status reporting the requested width."""
+        """Wait for the requested width, or an idle detected grip if allowed."""
         self._status = None
         deadline = time.monotonic() + timeout
         while True:
@@ -103,7 +104,10 @@ class RemoteGripper(Node):
             if (
                 status is not None
                 and not status.busy
-                and abs(status.grip_width - width) <= tolerance
+                and (
+                    abs(status.grip_width - width) <= tolerance
+                    or (accept_detected_grip and status.grip_det)
+                )
             ):
                 return status
             remaining = deadline - time.monotonic()

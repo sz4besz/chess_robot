@@ -2,21 +2,29 @@
 #define ROBOT_CONTROLLER_HPP
 
 #include <rclcpp/rclcpp.hpp>
+#include <rclcpp_action/rclcpp_action.hpp>
 #include <geometry_msgs/msg/point.hpp>
-#include <std_msgs/msg/string.hpp>
 #include <std_srvs/srv/trigger.hpp>
 #include <string>
 #include <vector>
 
 #include "chess_robot/engine_client.h"
 #include "chess_robot/game_state.h"
+#include "ur_msgs/action/send_script.hpp"
 
 class ChessRobotController : public rclcpp::Node {
 private:
 
-    static std::string moveTypeToString(MoveType type);
+    using SendScript = ur_msgs::action::SendScript;
 
-    rclcpp::Publisher<std_msgs::msg::String>::SharedPtr urscript_pub_;
+    static std::string moveTypeToString(MoveType type);
+    bool executeScript(const std::string& script);
+    bool loadBoardCoordinates();
+    bool getBoardTilePosition(const std::string& tileName, geometry_msgs::msg::Point& point);
+    bool moveToTileFromPrompt();
+    void requestBoardAndRefreshTiles();
+
+    rclcpp_action::Client<SendScript>::SharedPtr script_action_client_;
 
     EngineClient engine;
     GameState gs;
@@ -31,7 +39,7 @@ private:
 public:
     ChessRobotController();
     void runDebug();
-    void run_chess_game();
+    void run_chess_game(bool startAtCamera = false);
     void executeUserMove();
     geometry_msgs::msg::Point getReservePos(bool useSecondSpot = false);
     
@@ -41,18 +49,18 @@ public:
     rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr tile_vision_client_;
     
     std::vector<geometry_msgs::msg::Point> pixelsToTCP(std::string centers);
-    void executeMove(Tile fromTile, Tile toTile, MoveType type);
+    bool executeMove(Tile fromTile, Tile toTile, MoveType type);
     std::string take_picture();
 
-    void movel(geometry_msgs::msg::Point pt, float height, std::string orientation);
-    void move_piece(geometry_msgs::msg::Point from_pt, geometry_msgs::msg::Point to_pt);
-    void movel_home_pos();
+    bool movel(geometry_msgs::msg::Point pt, float height, std::string orientation);
+    bool move_piece(geometry_msgs::msg::Point from_pt, geometry_msgs::msg::Point to_pt);
+    bool movel_home_pos();
 
-    void movej(geometry_msgs::msg::Point pt, float height, std::string orientation);
-    void movej_camera_pos();
-    void movej_home_pos();
+    bool movej(geometry_msgs::msg::Point pt, float height, std::string orientation);
+    bool movej_camera_pos();
+    bool movej_home_pos();
 
-    void set_gripper(int width, int force);
+    bool set_gripper(int width, int force);
 
 };
 

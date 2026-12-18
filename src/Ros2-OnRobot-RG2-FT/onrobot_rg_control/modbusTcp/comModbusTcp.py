@@ -39,7 +39,7 @@ class Communication(Node):
             bytesize=8,
             parity='E',
             baudrate=115200,
-            timeout=1)
+            timeout=3)
         self.client.connect()
 #----------------------------------------------------------
     def disconnectFromDevice(self):

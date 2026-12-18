@@ -4,8 +4,10 @@ import os
 
 import cv2 as cv
 import numpy as np
+import torch
+from PIL import Image
 
-from imrec import BOARD_SIZE, CORNER_IDS, imrec, map_board_positions
+from imrec import BOARD_SIZE, CORNER_IDS, generate_fen, imrec, map_board_positions
 
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -25,7 +27,6 @@ TILE_CENTERS = [
     for row in range(8)
     for column in range(8)
 ]
-LABELED_SQUARES = {"a8", "h8", "a1", "h1", "e4", "d5"}
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
 
 
@@ -34,34 +35,139 @@ def save_image(path, image):
         raise RuntimeError(f"Could not write debug image: {path}")
 
 
-def draw_piece_detection(warped, grid, fen):
+def classify_board_with_confidences(vision, warped, grid):
     board = []
-    for fen_row in fen.split("/"):
-        row = []
-        for char in fen_row:
-            if char.isdigit():
-                row.extend([""] * int(char))
-            else:
-                row.append(char)
-        board.append(row)
-
-    pieces = warped.copy()
-    for r, row in enumerate(board):
-        for c, piece in enumerate(row):
-            if not piece:
-                continue
-            x1, x2 = grid[c:c + 2]
-            y1, y2 = grid[r:r + 2]
-            cv.rectangle(pieces, (x1, y1), (x2, y2), (0, 255, 0), 2)
-            size, _ = cv.getTextSize(piece, cv.FONT_HERSHEY_SIMPLEX, 1.0, 2)
-            x = x1 + (x2 - x1 - size[0]) // 2
-            y = y1 + (y2 - y1 + size[1]) // 2
-            for color, thickness in (((0, 0, 0), 4), ((0, 255, 255), 2)):
-                cv.putText(
-                    pieces, piece, (x, y), cv.FONT_HERSHEY_SIMPLEX, 1.0,
-                    color, thickness, cv.LINE_AA,
+    piece_detections = []
+    with torch.no_grad():
+        for r in range(8):
+            row_pieces = []
+            for c in range(8):
+                tile = cv.bilateralFilter(
+                    warped[grid[r]:grid[r + 1], grid[c]:grid[c + 1]],
+                    9,
+                    75,
+                    75,
                 )
-    return pieces
+                pil_img = Image.fromarray(cv.cvtColor(tile, cv.COLOR_BGR2RGB))
+                tensor = vision.transform(pil_img).unsqueeze(0).to(vision.device)
+                probabilities = torch.softmax(vision.model(tensor), dim=1)[0]
+                top_indices = torch.topk(probabilities, k=2).indices.tolist()
+                piece = vision.classes[top_indices[0]]
+                row_pieces.append(piece)
+                if piece != "empty":
+                    square = f"{'abcdefgh'[c]}{'87654321'[r]}"
+                    piece_detections.append(
+                        (
+                            square,
+                            piece,
+                            float(probabilities[top_indices[0]].item()),
+                            vision.classes[top_indices[1]],
+                            float(probabilities[top_indices[1]].item()),
+                        )
+                    )
+            board.append(row_pieces)
+
+    return generate_fen(board), piece_detections
+
+
+def draw_marker_square(image, corners, ids, marker_map):
+    annotated = cv.aruco.drawDetectedMarkers(image.copy(), corners, ids)
+    points = np.float32([marker_map[marker_id] for marker_id in CORNER_IDS])
+    polygon = np.round(points).astype(np.int32)
+    cv.polylines(annotated, [polygon], True, (0, 255, 255), 2, cv.LINE_AA)
+
+    center = points.mean(axis=0)
+    angles = {}
+    for index, marker_id in enumerate(CORNER_IDS):
+        point = points[index]
+        to_previous = points[index - 1] - point
+        to_next = points[(index + 1) % len(points)] - point
+        cosine = np.dot(to_previous, to_next) / (
+            np.linalg.norm(to_previous) * np.linalg.norm(to_next)
+        )
+        angle = float(np.degrees(np.arccos(np.clip(cosine, -1.0, 1.0))))
+        angles[marker_id] = angle
+
+        label_point = point + 0.3 * (center - point)
+        label = f"{angle:.1f} deg"
+        origin = tuple(np.round(label_point).astype(int))
+        cv.putText(
+            annotated, label, origin, cv.FONT_HERSHEY_SIMPLEX, 0.55,
+            (0, 0, 0), 3, cv.LINE_AA,
+        )
+        cv.putText(
+            annotated, label, origin, cv.FONT_HERSHEY_SIMPLEX, 0.55,
+            (0, 255, 255), 1, cv.LINE_AA,
+        )
+
+    return annotated, angles
+
+
+def draw_piece_analysis(warped, grid, piece_detections):
+    scale = 2
+    board_image = cv.resize(
+        warped,
+        (warped.shape[1] * scale, warped.shape[0] * scale),
+        interpolation=cv.INTER_CUBIC,
+    )
+    image = board_image
+
+    for square, piece, confidence, second_piece, second_confidence in piece_detections:
+        column = ord(square[0]) - ord("a")
+        row = 8 - int(square[1])
+        x1, x2 = (grid[column:column + 2] * scale).astype(int)
+        y1, y2 = (grid[row:row + 2] * scale).astype(int)
+        confidence = float(np.clip(confidence, 0.0, 1.0))
+        color = (0, round(210 * confidence), round(210 * (1.0 - confidence)))
+        labels = (
+            square,
+            f"1: {piece} {confidence:.1%}",
+            f"2: {second_piece} {second_confidence:.1%}",
+        )
+        font_scale = 0.42
+        thickness = 1
+        text_sizes = [
+            cv.getTextSize(label, cv.FONT_HERSHEY_SIMPLEX, font_scale, thickness)
+            for label in labels
+        ]
+        text_width = max(size[0][0] for size in text_sizes)
+        badge_x = x1 + 4
+        badge_y = y1 + 4
+        line_height = max(size[0][1] + size[1] for size in text_sizes)
+        cv.rectangle(
+            image,
+            (badge_x, badge_y),
+            (badge_x + text_width + 8, badge_y + line_height * 3 + 8),
+            color,
+            cv.FILLED,
+        )
+        for index, (label, (size, baseline)) in enumerate(zip(labels, text_sizes)):
+            cv.putText(
+                image,
+                label,
+                (badge_x + 4, badge_y + 4 + line_height * (index + 1) - baseline),
+                cv.FONT_HERSHEY_SIMPLEX,
+                font_scale,
+                (255, 255, 255),
+                thickness,
+                cv.LINE_AA,
+            )
+        cv.rectangle(image, (x1, y1), (x2, y2), color, 2)
+        piece_size, _ = cv.getTextSize(
+            piece, cv.FONT_HERSHEY_SIMPLEX, 1.0, 2
+        )
+        piece_x = x1 + (x2 - x1 - piece_size[0]) // 2
+        piece_y = y1 + (y2 - y1 + piece_size[1]) // 2
+        cv.putText(
+            image, piece, (piece_x, piece_y), cv.FONT_HERSHEY_SIMPLEX, 1.0,
+            (0, 0, 0), 5, cv.LINE_AA,
+        )
+        cv.putText(
+            image, piece, (piece_x, piece_y), cv.FONT_HERSHEY_SIMPLEX, 1.0,
+            (0, 255, 255), 2, cv.LINE_AA,
+        )
+
+    return image
 
 
 def process_image(name, vision, image_dir, output_dir):
@@ -74,20 +180,17 @@ def process_image(name, vision, image_dir, output_dir):
     if ids is None or any(marker_id not in marker_map for marker_id in CORNER_IDS):
         raise RuntimeError(f"Missing board markers in {name}")
 
-    fen = vision.get_board(image)
-    tcp_payload = vision.get_tcp_centers(image, marker_map)
-    if fen is None or tcp_payload is None:
-        raise RuntimeError(f"imrec could not process {name}")
-    tcp_points = [tuple(map(float, item.split(","))) for item in tcp_payload.split()]
-    if len(tcp_points) != 64:
-        raise RuntimeError(f"Expected 64 TCP centers for {name}, got {len(tcp_points)}")
-
     output_path = os.path.join(output_dir, f"test_{os.path.splitext(name)[0]}")
     os.makedirs(output_path, exist_ok=True)
-    save_image(
-        os.path.join(output_path, "debug_01_aruco.png"),
-        cv.aruco.drawDetectedMarkers(image.copy(), corners, ids),
+
+
+    marker_image, marker_angles = draw_marker_square(
+        image, corners, ids, marker_map
     )
+    save_image(os.path.join(output_path, "debug_01_aruco.png"), marker_image)
+    print(f"\n[{name}] Interior angles between neighboring corner markers:")
+    for marker_id in CORNER_IDS:
+        print(f"  Marker {marker_id}: {marker_angles[marker_id]:.1f} deg")
 
     pixel_centers = map_board_positions(marker_map, TILE_CENTERS)
     if pixel_centers is None:
@@ -108,40 +211,33 @@ def process_image(name, vision, image_dir, output_dir):
         cv.getPerspectiveTransform(board_corners, destination),
         (BOARD_SIZE, BOARD_SIZE),
     )
-    save_image(os.path.join(output_path, "debug_03_warped.png"), warped)
 
     grid = np.linspace(0, BOARD_SIZE, 9).astype(int)
+    fen, piece_detections = classify_board_with_confidences(vision, warped, grid)
     grid_image = warped.copy()
     for point in grid:
         cv.line(grid_image, (point, 0), (point, BOARD_SIZE), (255, 0, 0), 2)
         cv.line(grid_image, (0, point), (BOARD_SIZE, point), (255, 0, 0), 2)
-    save_image(os.path.join(output_path, "debug_04_grid.png"), grid_image)
+    save_image(os.path.join(output_path, "debug_03_grid.png"), grid_image)
+    analysis_image_path = os.path.join(
+        output_path, "debug_04_piece_analysis.png"
+    )
     save_image(
-        os.path.join(output_path, "debug_05_piece_detection.png"),
-        draw_piece_detection(warped, grid, fen),
+        analysis_image_path,
+        draw_piece_analysis(warped, grid, piece_detections),
     )
 
-    tcp_image = cv.aruco.drawDetectedMarkers(image.copy(), corners, ids)
-    for index, (pixel, tcp) in enumerate(zip(pixel_centers, tcp_points)):
-        x, y = map(int, np.round(pixel))
-        cv.circle(tcp_image, (x, y), 4, (0, 0, 255), -1)
-        row, column = divmod(index, 8)
-        square = f"{'abcdefgh'[column]}{'87654321'[row]}"
-        if square in LABELED_SQUARES:
-            cv.putText(
-                tcp_image,
-                f"{square}: {tcp[0]:.3f},{tcp[1]:.3f}",
-                (x + 5, y - 5),
-                cv.FONT_HERSHEY_SIMPLEX,
-                0.38,
-                (0, 255, 0),
-                1,
-                cv.LINE_AA,
-            )
-    save_image(os.path.join(output_path, "debug_06_tcp_centers.png"), tcp_image)
-
     print(f"\n[{name}] FEN: {fen}")
-    print(f"[{name}] TCP centers (a8 to h1):\n{tcp_payload}")
+    if piece_detections:
+        print(f"[{name}] Highest and second highest class confidence per piece:")
+        for square, piece, confidence, second_piece, second_confidence in piece_detections:
+            print(
+                f"  {square}: 1st {piece} {confidence:.1%}, "
+                f"2nd {second_piece} {second_confidence:.1%}"
+            )
+    else:
+        print(f"[{name}] No piece detections.")
+    print(f"[{name}] Piece analysis image: {analysis_image_path}")
     print(f"[{name}] Debug images saved to {output_path}")
 
 

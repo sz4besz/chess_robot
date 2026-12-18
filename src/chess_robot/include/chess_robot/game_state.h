@@ -113,6 +113,7 @@ public:
     void move(Tile fromTile, Tile toTile, char promotion = ' ');
     std::string updateCastling();
     void detectMove(std::string newPos);
+    bool isMoveValid(const std::string& newPos);
     MoveType getMoveType(Tile fromTile, Tile toTile);
 
 };

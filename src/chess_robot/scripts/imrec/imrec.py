@@ -7,10 +7,10 @@ from torchvision import models, transforms
 
 # ArUco marker positions in robot base coords (IDs 0, 1, 2, 3)
 ROBOT_MARKER_COORDS = np.float32([
-    [ 0.26379, -0.24659],
-    [ -0.04034, -0.25112],
-    [0.26718, -0.48389],
-    [-0.0380, -0.48924],
+    [ 0.18434, -0.25986 ], # 0
+    [-0.12082, -0.26374 ], # 1
+    [ 0.18703, -0.49598 ], # 2
+    [-0.11709, -0.50053 ], # 3
 ])
 TILE_SIZE = 64
 BOARD_SIZE = TILE_SIZE * 8
